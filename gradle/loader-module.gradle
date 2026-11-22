@@ -39,7 +39,8 @@ base {
 
 java {
     toolchain {
-        languageVersion = JavaLanguageVersion.of(javaTarget)
+        // Always build on the Java 21 developer JDK; `options.release` below pins the language level and API of an older target.
+        languageVersion = JavaLanguageVersion.of(Math.max(javaTarget, 21))
     }
     withSourcesJar()
 }

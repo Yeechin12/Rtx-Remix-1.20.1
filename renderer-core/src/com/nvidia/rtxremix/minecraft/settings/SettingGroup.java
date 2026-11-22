@@ -13,7 +13,8 @@ public enum SettingGroup {
     BLOCK_LIGHTS(SettingCategory.LIGHTING, "rtxremix.settings.group.blockLights"),
     TONEMAPPING(SettingCategory.IMAGE, "rtxremix.settings.group.tonemapping"),
     EYE_ADAPTATION(SettingCategory.IMAGE, "rtxremix.settings.group.eyeAdaptation"),
-    MATERIALS(SettingCategory.MATERIALS, "rtxremix.settings.group.materials");
+    MATERIALS(SettingCategory.MATERIALS, "rtxremix.settings.group.materials"),
+    LIGHT_TRANSFORM(SettingCategory.LIGHT_TRANSFORM, "rtxremix.settings.group.lightTransform");
 
     private final SettingCategory category;
     private final String labelKey;

@@ -326,6 +326,44 @@ public class SkyRenderer {
     }
 
     /**
+     * IEEE 754 binary16 bits of a float, rounded to nearest even. Equivalent to {@code Float.floatToFloat16}, which
+     * needs Java 20; the minimum supported Java here is 17.
+     */
+    static short floatToHalfBits(float value) {
+        int bits = Float.floatToRawIntBits(value);
+        int sign = (bits >>> 16) & 0x8000;
+        int biased = (bits >>> 23) & 0xFF;
+        int mantissa = bits & 0x7FFFFF;
+        if (biased == 0xFF) {
+            return (short) (sign | 0x7C00 | (mantissa != 0 ? 0x200 | (mantissa >>> 13) : 0));
+        }
+        int exponent = biased - 127 + 15;
+        if (exponent >= 0x1F) {
+            return (short) (sign | 0x7C00);
+        }
+        if (exponent <= 0) {
+            if (exponent < -10) {
+                return (short) sign;
+            }
+            mantissa |= 0x800000;
+            int shift = 14 - exponent;
+            int half = mantissa >> shift;
+            int remainder = mantissa & ((1 << shift) - 1);
+            int middle = 1 << (shift - 1);
+            if (remainder > middle || (remainder == middle && (half & 1) == 1)) {
+                half++;
+            }
+            return (short) (sign | half);
+        }
+        int half = (exponent << 10) | (mantissa >> 13);
+        int remainder = mantissa & 0x1FFF;
+        if (remainder > 0x1000 || (remainder == 0x1000 && (half & 1) == 1)) {
+            half++;
+        }
+        return (short) (sign | half);
+    }
+
+    /**
      * Fills an RGBA16F equirect of the dome's resolution with one opaque radiance, leaving the
      * buffer positioned at zero with its limit on the last dome byte.
      *
@@ -336,10 +374,10 @@ public class SkyRenderer {
             throw new IllegalArgumentException(
                     "Dome buffer is smaller than " + SkyAtmosphereSource.OUTPUT_BYTES);
         }
-        short r = Float.floatToFloat16(radiance[0]);
-        short g = Float.floatToFloat16(radiance[1]);
-        short b = Float.floatToFloat16(radiance[2]);
-        short a = Float.floatToFloat16(1.0f);
+        short r = floatToHalfBits(radiance[0]);
+        short g = floatToHalfBits(radiance[1]);
+        short b = floatToHalfBits(radiance[2]);
+        short a = floatToHalfBits(1.0f);
         pixels.clear();
         pixels.order(ByteOrder.nativeOrder());
         pixels.limit(SkyAtmosphereSource.OUTPUT_BYTES);

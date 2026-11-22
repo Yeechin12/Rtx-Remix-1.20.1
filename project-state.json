@@ -140,6 +140,64 @@
           "packageSourceTask": "jar"
         }
       }
+    },
+    "1.20.1": {
+      "supportTier": "active",
+      "defaultLoader": "fabric",
+      "minecraft": {
+        "version": "1.20.1",
+        "module": "versions/1.20.1/minecraft",
+        "versionRange": "[1.20.1,1.20.2)",
+        "javaTarget": 17,
+        "dataVersion": 3465,
+        "hostGraphicsBackend": "opengl"
+      },
+      "loaders": {
+        "fabric": {
+          "displayName": "Fabric",
+          "module": "versions/1.20.1/fabric",
+          "provider": "fabric",
+          "projectPath": ":versions:1.20.1:fabric",
+          "supportTier": "active",
+          "developmentArtifact": {
+            "directory": "versions/1.20.1/fabric/build/libs",
+            "pattern": "rtx-remix-renderer-*.jar"
+          },
+          "installedJar": "rtx-remix-renderer-fabric.jar",
+          "builtinResourcePack": "fabric",
+          "gradle": {
+            "build": ":versions:1.20.1:fabric:build",
+            "test": ":versions:1.20.1:fabric:test",
+            "package": ":versions:1.20.1:fabric:package",
+            "prepare": [
+              ":versions:1.20.1:fabric:stageFabricApi"
+            ]
+          },
+          "prism": {
+            "uid": "net.fabricmc.fabric-loader",
+            "name": "Fabric Loader",
+            "version": "0.16.10"
+          },
+          "gradlePlugin": {
+            "id": "fabric-loom",
+            "version": "1.9.2",
+            "repository": "https://maven.fabricmc.net/"
+          },
+          "loader": {
+            "coordinate": "net.fabricmc:fabric-loader",
+            "version": "0.16.10",
+            "versionRange": ">=0.16.10"
+          },
+          "api": {
+            "coordinate": "net.fabricmc.fabric-api:fabric-api",
+            "version": "0.92.12+1.20.1",
+            "versionRange": ">=0.92.12+1.20.1"
+          },
+          "metadataFile": "fabric.mod.json",
+          "archiveBaseName": "rtx-remix-renderer",
+          "packageSourceTask": "remapJar"
+        }
+      }
     }
   }
 }

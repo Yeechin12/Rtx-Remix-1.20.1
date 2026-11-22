@@ -4,6 +4,7 @@
  */
 package com.nvidia.rtxremix.minecraft.asset;
 
+import com.nvidia.rtxremix.minecraft.lightfix.LightFixState;
 import com.nvidia.rtxremix.RemixAPI;
 import com.nvidia.rtxremix.TextureFromMemoryInfo;
 import com.nvidia.rtxremix.minecraft.util.DirectBufferPool;
@@ -36,7 +37,7 @@ public class RemixTexture extends RemixAssetBase {
     @Override
     protected long doCreate(RemixAPI api, long hash) {
         TextureFromMemoryInfo info = new TextureFromMemoryInfo();
-        info.hash = hash;
+        info.hash = LightFixState.texHash(hash, width, height, purpose);
         info.width = width;
         info.height = height;
         info.format = format;

@@ -4,6 +4,7 @@
  */
 package com.nvidia.rtxremix.minecraft.texture;
 
+import com.nvidia.rtxremix.minecraft.lightfix.LightFixState;
 import com.nvidia.rtxremix.core.terrain.TerrainMaterialSet;
 import com.nvidia.rtxremix.core.terrain.TerrainRenderLayer;
 import com.nvidia.rtxremix.core.terrain.TerrainTexturePolicy;
@@ -616,7 +617,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
         }
         return mb.translucentExt(MaterialInfoTranslucentEXT.builder()
                 .refractiveIndex(COMMON_GLASS_IOR).transmittanceColor(0.97f, 0.97f, 0.97f)
-                .transmittanceTexture(atlasAlbedo.getHandle()).transmittanceMeasurementDistance(0.35f)
+                .transmittanceTexture(atlasAlbedo.getHandle()).transmittanceMeasurementDistance(LightFixState.glassMeasure(LightFixState.SHIPPED_GLASS_MEASURE))
                 .useDiffuseLayer(false).build()).build();
     }
 
@@ -637,7 +638,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
         }
         return createMaterialViaStore(mb.translucentExt(MaterialInfoTranslucentEXT.builder()
                 .refractiveIndex(COMMON_GLASS_IOR).transmittanceColor(0.97f, 0.97f, 0.97f)
-                .transmittanceMeasurementDistance(0.35f)
+                .transmittanceMeasurementDistance(LightFixState.glassMeasure(LightFixState.SHIPPED_GLASS_MEASURE))
                 .useDiffuseLayer(true).build()).build());
     }
 
@@ -735,7 +736,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
                     .spriteSheetFps(20)
                     .translucentExt(MaterialInfoTranslucentEXT.builder()
                             .refractiveIndex(waterIor)
-                            .transmittanceColor(waterTransmittanceR, waterTransmittanceG, waterTransmittanceB)
+                            .transmittanceColor(waterTransmittanceR, waterTransmittanceG, LightFixState.waterBlue(waterTransmittanceB))
                             .transmittanceMeasurementDistance(waterTransmittanceDistance)
                             .useDiffuseLayer(false)
                             .build())
@@ -1077,7 +1078,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
         if (se.emissive != null) mb.emissiveTexture(se.emissive.getHandle()).emissiveIntensity(100.0f);
         return createMaterialViaStore(mb.translucentExt(MaterialInfoTranslucentEXT.builder()
                 .refractiveIndex(COMMON_GLASS_IOR).transmittanceColor(0.97f, 0.97f, 0.97f)
-                .transmittanceMeasurementDistance(0.35f)
+                .transmittanceMeasurementDistance(LightFixState.glassMeasure(LightFixState.SHIPPED_GLASS_MEASURE))
                 .useDiffuseLayer(true).build()).build());
     }
 

@@ -4,6 +4,7 @@
  */
 package com.nvidia.rtxremix.minecraft.sky;
 
+import com.nvidia.rtxremix.minecraft.lightfix.LightFixState;
 import com.nvidia.rtxremix.LightInfo;
 import com.nvidia.rtxremix.LightInfoDistantEXT;
 import com.nvidia.rtxremix.RemixAPI;
@@ -140,7 +141,7 @@ public final class SkyLightRenderer implements AutoCloseable {
                                 -positionDirection[0],
                                 -positionDirection[1],
                                 -positionDirection[2])
-                        .angularDiameterDegrees(angularDiameterDegrees)
+                        .angularDiameterDegrees(LightFixState.skyDiameter(angularDiameterDegrees))
                         .volumetricRadianceScale(1.0f)
                         .build())
                 .build();
