@@ -1,5 +1,42 @@
 # RTX Remix for Minecraft
 
+> ## Community port: Minecraft 1.20.1 with a native Forge 47.x module
+>
+> This repository is a community port of
+> [NVIDIAGameWorks/rtx-remix-minecraft](https://github.com/NVIDIAGameWorks/rtx-remix-minecraft)
+> to **Minecraft 1.20.1**. It builds on the 1.20.1 Fabric port by
+> [PurrsianMilkman](https://github.com/PurrsianMilkman/Minecraft-RTX-Remix-1.20.1-Lightfix)
+> and adds a native **Forge** loader module under `versions/1.20.1/forge/`.
+>
+> | Target | Status |
+> | --- | --- |
+> | 1.20.1 Fabric | Carried over from the fork above (community, experimental) |
+> | 1.20.1 Forge 47.x | Added here: compiles, unit tests pass, builds a self-contained JAR, and the renderer initializes in a Forge 1.20.1 client |
+>
+> 1.20.1 Forge notes:
+>
+> - Requirements: Minecraft 1.20.1, Forge 47.x, Windows 10/11 x64, GeForce RTX 30 series or newer.
+> - Build the distributable JAR with
+>   `gradlew :versions:1.20.1:forge:packageJar -PmcVersion=1.20.1 -Ploader=forge -Parch=win64`.
+>   `packageJar` consumes the `jarJar` archive, and `jarJar` is finalized by
+>   `reobfJarJar` so the shipped classes carry SRG member names, which Forge
+>   1.20.1 production requires.
+> - `versions/1.20.1/forge/src/main/resources/META-INF/accesstransformer.cfg`
+>   is the 1.20.1 SRG access transformer; `accesstransformer.mojmap.cfg` is the
+>   readable Mojmap counterpart.
+> - Known gaps: mods that bypass the vanilla model / `VertexConsumer` path are
+>   not captured (for example Flywheel's instanced kinetic blocks from Create),
+>   and Embeddium / Oculus conflict with the chunk and render capture and must
+>   be removed.
+>
+> Changes relative to the Fabric fork: `project-state.json` (1.20.1 Forge loader
+> entry), `versions/1.20.1/forge/` (new module), and small MinGW compatibility
+> guards in `rtxremix-java/native/` (`__try` only under `_MSC_VER`, a
+> `__cpuidex` fallback, and DLL search path handling while loading the runtime).
+>
+> Everything below is the original 1.21.1-focused documentation; it still
+> applies to the shared renderer and to that version.
+
 Play Minecraft Java Edition 1.21.1 with real-time path tracing on a GeForce RTX
 GPU, powered by NVIDIA RTX Remix.
 
