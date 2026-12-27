@@ -23,8 +23,13 @@ public final class ForgeNetworking {
     private static final SimpleChannel CHANNEL = NetworkRegistry.newSimpleChannel(
             new ResourceLocation(MinecraftPlatform.RESOURCE_NAMESPACE, "main"),
             () -> PROTOCOL,
-            PROTOCOL::equals,
-            PROTOCOL::equals);
+            // Accept peers without the channel (vanilla servers/clients) so
+            // installing this mod does not lock the client out of servers
+            // that do not run it; peers with the channel must match PROTOCOL.
+            version -> PROTOCOL.equals(version)
+                    || NetworkRegistry.ABSENT.equals(version),
+            version -> PROTOCOL.equals(version)
+                    || NetworkRegistry.ABSENT.equals(version));
 
     private ForgeNetworking() {
     }

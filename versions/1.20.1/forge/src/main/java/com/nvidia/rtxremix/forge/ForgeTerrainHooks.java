@@ -188,11 +188,37 @@ public final class ForgeTerrainHooks implements MinecraftTerrainHooks.Hooks {
                 nz = direction.getStepZ();
             }
 
-            int color = 0xFFFFFFFF;
+            // Per-vertex colors are packed ABGR in the baked quad; the
+            // shared BlockQuad color is ARGB (see tintFrapiColor), so swap
+            // the red/blue bytes. BlockQuad carries one color, so average
+            // the four vertices like the Fabric path's single capture.
+            int alpha = 0;
+            int red = 0;
+            int green = 0;
+            int blue = 0;
+            for (int vertex = 0; vertex < 4; vertex++) {
+                int packed = vertices[vertex * 8 + 3];
+                alpha += (packed >>> 24) & 0xFF;
+                blue += (packed >>> 16) & 0xFF;
+                green += (packed >>> 8) & 0xFF;
+                red += packed & 0xFF;
+            }
+            int color = ((alpha / 4) << 24)
+                    | ((red / 4) << 16)
+                    | ((green / 4) << 8)
+                    | (blue / 4);
             if (quad.isTinted()) {
                 int tint = Minecraft.getInstance().getBlockColors()
                         .getColor(state, world, pos, quad.getTintIndex());
-                color = 0xFF000000 | (tint & 0x00FFFFFF);
+                int tintedRed = ((color >>> 16) & 0xFF)
+                        * ((tint >>> 16) & 0xFF) / 0xFF;
+                int tintedGreen = ((color >>> 8) & 0xFF)
+                        * ((tint >>> 8) & 0xFF) / 0xFF;
+                int tintedBlue = (color & 0xFF) * (tint & 0xFF) / 0xFF;
+                color = (color & 0xFF000000)
+                        | (tintedRed << 16)
+                        | (tintedGreen << 8)
+                        | tintedBlue;
             }
 
             TextureAtlasSprite sprite = quad.getSprite();
