@@ -68,7 +68,8 @@ public final class ForgeContent {
     }
 
     private static void onBuildCreativeTab(BuildCreativeModeTabContentsEvent event) {
-        if (event.getTabKey() == CreativeModeTabs.FUNCTIONAL_BLOCKS) {
+        if (event.getTabKey() == CreativeModeTabs.FUNCTIONAL_BLOCKS
+                && beaconItem != null) {
             event.accept(beaconItem);
         }
     }

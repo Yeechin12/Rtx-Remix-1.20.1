@@ -11,6 +11,7 @@ import com.nvidia.rtxremix.minecraft.RtxClientCommands;
 import com.nvidia.rtxremix.minecraft.block.CopperBeaconBlockEntity;
 import com.nvidia.rtxremix.minecraft.block.CopperBeaconScreenHandler;
 import com.nvidia.rtxremix.minecraft.entity.CopperBeaconBlockEntityRenderer;
+import com.nvidia.rtxremix.minecraft.lightfix.LightFixController;
 import com.nvidia.rtxremix.minecraft.particle.rapids.RapidFoamDotParticle;
 import com.nvidia.rtxremix.minecraft.particle.rapids.RapidFoamParticle;
 import com.nvidia.rtxremix.minecraft.particle.rapids.RapidFoamParticles;
@@ -26,6 +27,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.AbstractWidget;
 import net.minecraft.client.gui.screens.MenuScreens;
 import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.packs.resources.ResourceManagerReloadListener;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -63,6 +65,10 @@ final class ForgeClientBootstrap {
             var listener = Minecraft.getInstance().getConnection();
             return listener != null ? listener.getConnection() : null;
         });
+        // Light fix: push its switches to their readers before any chunk is
+        // built, mirroring the Fabric entry point. Hotkeys are registered in
+        // onRegisterKeyMappings and runtime options are written from the tick.
+        LightFixController.initialize(RUNTIME::saveSettings);
         RUNTIME.bootstrap();
         modBus.addListener(ForgeClientBootstrap::onClientSetup);
         modBus.addListener(ForgeClientBootstrap::onRegisterLayers);
@@ -134,6 +140,9 @@ final class ForgeClientBootstrap {
         toggleRtx = MinecraftClientRuntime.createToggleRtxKey();
         event.register(toggleHeldLights);
         event.register(toggleRtx);
+        for (KeyMapping key : LightFixController.createKeys()) {
+            event.register(key);
+        }
     }
 
     private static void onRegisterReloadListeners(
@@ -149,6 +158,7 @@ final class ForgeClientBootstrap {
         }
         Minecraft client = Minecraft.getInstance();
         RUNTIME.handleKeyMappings(client, toggleHeldLights, toggleRtx);
+        LightFixController.onClientTick(client);
         RUNTIME.onClientTick(client);
     }
 
@@ -177,6 +187,17 @@ final class ForgeClientBootstrap {
     }
 
     private static void onScreenInit(ScreenEvent.Init.Post event) {
+        // MinecraftSettingsButton.add de-duplicates by removing from the list
+        // it is given, but Forge's listener list is not that list: remove any
+        // RTX button left by a previous Init of this screen from the event
+        // itself, so repeated Init cannot stack buttons.
+        Component label = Component.translatable("rtxremix.settings.button");
+        for (var listener : new ArrayList<>(event.getListenersList())) {
+            if (listener instanceof AbstractWidget widget
+                    && widget.getMessage().equals(label)) {
+                event.removeListener(widget);
+            }
+        }
         var widgets = new ArrayList<AbstractWidget>();
         for (var listener : event.getListenersList()) {
             if (listener instanceof AbstractWidget widget) {

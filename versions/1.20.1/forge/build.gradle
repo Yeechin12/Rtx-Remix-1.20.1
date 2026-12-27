@@ -82,7 +82,7 @@ repositories {
 dependencies {
     minecraft "net.minecraftforge:forge:${minecraftVersion}-${forgeVersion}"
     implementation jarJar('io.github.llamalad7:mixinextras-forge:0.4.1') {
-        jarJar.ranged(it, '[0.4.1,)')
+        jarJar.ranged(it, '[0.4.1,0.5)')
     }
     compileOnly 'io.github.llamalad7:mixinextras-common:0.4.1'
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
@@ -121,6 +121,91 @@ tasks.named('jar', Jar) {
 
 tasks.named('build') {
     dependsOn 'jarJar'
+}
+
+// packageJar (from gradle/loader-module.gradle) zipTrees the jarJar archive.
+// finalizedBy alone does not order it after reobfJarJar, so make the
+// reobfuscated artifact a hard prerequisite: the distributable must never
+// read the Mojmap-named JAR before reobfJarJar has rewritten it to SRG.
+tasks.named('packageJar') {
+    dependsOn 'reobfJarJar'
+    mustRunAfter 'reobfJarJar'
+}
+
+processResources {
+    // The Mojmap access transformer is the readable source of the SRG one;
+    // FML only reads accesstransformer.cfg, so keep the source out of the JAR.
+    exclude 'META-INF/accesstransformer.mojmap.cfg'
+}
+
+// Ported from the 1.21.1 Forge verifyPackageJar checks, with the naming
+// assertions inverted: 1.20.1 production runs SRG names, so the refmap must
+// be present and selected, and shipped classes must carry SRG selectors.
+verifyPackageJarTask.configure {
+    doLast {
+        File archive = packageJarArchive.get().asFile
+        def zip = new java.util.zip.ZipFile(archive)
+        try {
+            def entries = zip.entries().toList()*.name
+            if (!entries.contains('META-INF/jarjar/metadata.json')) {
+                throw new GradleException('Forge package is missing JarJar metadata')
+            }
+            if (!entries.any {
+                it.startsWith('META-INF/jarjar/mixinextras-forge-') && it.endsWith('.jar')
+            }) {
+                throw new GradleException('Forge package is missing the nested MixinExtras runtime')
+            }
+            [
+                'META-INF/LICENSE',
+                'META-INF/NOTICE',
+                'META-INF/THIRD_PARTY_NOTICES.md',
+                'META-INF/accesstransformer.cfg',
+                'rtx-remix-renderer-refmap.json'
+            ].each { name ->
+                if (!entries.contains(name)) {
+                    throw new GradleException("Forge package is missing ${name}")
+                }
+            }
+            if (entries.contains('META-INF/accesstransformer.mojmap.cfg')) {
+                throw new GradleException(
+                        'Forge package must not ship the Mojmap access transformer source')
+            }
+            [
+                'rtx-remix-renderer.mixins.json',
+                'rtx-remix-renderer.vanilla-section.mixins.json',
+                'rtx-remix-renderer.forge.mixins.json'
+            ].each { name ->
+                def entry = zip.getEntry(name)
+                if (entry == null) {
+                    throw new GradleException("Forge package is missing ${name}")
+                }
+                String config = zip.getInputStream(entry).getText('UTF-8')
+                if (!config.contains('"refmap"')) {
+                    throw new GradleException(
+                            "${name} must select the SRG refmap on Forge 1.20.1")
+                }
+            }
+            // A shipped adapter class must reference SRG member names
+            // (m_12345_ / f_12345_); Mojmap-only names mean packageJar read
+            // the archive before reobfJarJar rewrote it.
+            String className =
+                    'com/nvidia/rtxremix/forge/ForgeClientBootstrap.class'
+            def classEntry = zip.getEntry(className)
+            if (classEntry == null) {
+                throw new GradleException("Forge package is missing ${className}")
+            }
+            String constantPool = new String(
+                    zip.getInputStream(classEntry).bytes,
+                    java.nio.charset.StandardCharsets.ISO_8859_1)
+            if (!(constantPool =~ /[mf]_\d+_/)) {
+                throw new GradleException(
+                        "${className} carries no SRG selectors; " +
+                        'the production artifact appears not reobfuscated')
+            }
+        } finally {
+            zip.close()
+        }
+    }
 }
 
 test {

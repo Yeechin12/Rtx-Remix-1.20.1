@@ -28,6 +28,14 @@
 >   not captured (for example Flywheel's instanced kinetic blocks from Create),
 >   and Embeddium / Oculus conflict with the chunk and render capture and must
 >   be removed.
+> - The Lightfix mesh/material switches are wired on Forge as on Fabric, but
+>   its shader side only takes effect with the patched runtime produced by
+>   `lightfix/build_patched_runtime.py`; the stock runtime shipped in the
+>   package does not run the fixed shader code.
+> - Building requires a Windows environment (the native bridge and runtime
+>   packaging are Windows-only). A MinGW-built native bridge has no SEH crash
+>   guard (`__try` is MSVC-only), so a fault inside the Remix runtime takes
+>   the JVM down without the diagnostic forwarding an MSVC build provides.
 >
 > Changes relative to the Fabric fork: `project-state.json` (1.20.1 Forge loader
 > entry), `versions/1.20.1/forge/` (new module), and small MinGW compatibility
