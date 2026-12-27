@@ -429,11 +429,15 @@ static LONG remixFaultFilter(EXCEPTION_POINTERS* ep) {
 // __except block is unreachable.
 template <typename Call>
 static auto remixCall(Call&& call) -> decltype(call()) {
+#if defined(_MSC_VER)
     __try {
         return call();
     } __except (remixFaultFilter(GetExceptionInformation())) {
     }
     return decltype(call())();
+#else
+    return call();
+#endif
 }
 
 // Tracy profiling: resolve ___tracy_* symbols from d3d9.dll at runtime so
@@ -664,10 +668,19 @@ static jint initializeRuntime(const wchar_t* dllPath)
     else parentDir[0] = L'\0';
 
     if (parentDir[0] != L'\0') {
+        AddDllDirectory(parentDir);
         SetDllDirectoryW(parentDir);
     }
 
+    wchar_t originalCwd[MAX_PATH];
+    DWORD originalCwdLength = GetCurrentDirectoryW(MAX_PATH, originalCwd);
+    if (parentDir[0] != L'\0') {
+        SetCurrentDirectoryW(parentDir);
+    }
     g_remixDll = LoadLibraryW(dllPath);
+    if (originalCwdLength > 0 && originalCwdLength < MAX_PATH) {
+        SetCurrentDirectoryW(originalCwd);
+    }
     if (!g_remixDll) {
         return REMIXAPI_ERROR_CODE_LOAD_LIBRARY_FAILURE;
     }

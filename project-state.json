@@ -196,6 +196,44 @@
           "metadataFile": "fabric.mod.json",
           "archiveBaseName": "rtx-remix-renderer",
           "packageSourceTask": "remapJar"
+        },
+        "forge": {
+          "displayName": "Forge",
+          "module": "versions/1.20.1/forge",
+          "provider": "forge",
+          "projectPath": ":versions:1.20.1:forge",
+          "supportTier": "active",
+          "developmentArtifact": {
+            "directory": "versions/1.20.1/forge/build/libs",
+            "pattern": "rtx-remix-renderer-forge-*.jar"
+          },
+          "installedJar": "rtx-remix-renderer-forge.jar",
+          "builtinResourcePack": "mod_resources",
+          "gradle": {
+            "build": ":versions:1.20.1:forge:build",
+            "test": ":versions:1.20.1:forge:test",
+            "package": ":versions:1.20.1:forge:package",
+            "prepare": []
+          },
+          "prism": {
+            "uid": "net.minecraftforge",
+            "name": "Forge",
+            "version": "47.4.0"
+          },
+          "gradlePlugin": {
+            "id": "net.minecraftforge.gradle",
+            "version": "6.0.54",
+            "repository": "https://maven.minecraftforge.net/"
+          },
+          "mixinGradleVersion": "0.7.38",
+          "loader": {
+            "coordinate": "net.minecraftforge:forge",
+            "version": "47.4.0",
+            "versionRange": "[47,)"
+          },
+          "metadataFile": "META-INF/mods.toml",
+          "archiveBaseName": "rtx-remix-renderer-forge",
+          "packageSourceTask": "jarJar"
         }
       }
     }

@@ -1,0 +1,136 @@
+/*
+ * SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+buildscript {
+    def modulePath = rootProject.relativePath(project.projectDir).replace('\\', '/')
+    def loaderEntry = gradle.ext.targetState.loaders.find { loaderId, candidate ->
+        candidate.projectPath == project.path && candidate.module == modulePath
+    }
+    if (loaderEntry == null) {
+        throw new GradleException(
+                "Project ${project.path} has no matching loader declaration")
+    }
+    repositories {
+        maven { url = 'https://repo.spongepowered.org/repository/maven-public/' }
+    }
+    dependencies {
+        classpath "org.spongepowered:mixingradle:" +
+                loaderEntry.value.mixinGradleVersion
+    }
+}
+
+plugins {
+    id 'java'
+    id 'net.minecraftforge.gradle'
+}
+apply plugin: 'org.spongepowered.mixin'
+jarJar.enable()
+apply from: rootProject.file('gradle/loader-module.gradle')
+
+// Forge's development module must expose classes and resources from one root.
+sourceSets.each {
+    def dir = layout.buildDirectory.dir("sourceSets/$it.name")
+    it.output.resourcesDir = dir
+    it.java.destinationDirectory = dir
+}
+
+def forgeVersion = loaderState.loader.version
+def isNarrowedArchBuild = archProperty != null
+logger.lifecycle("Package runtime arches: ${buildArches.join(', ')}" +
+        (isNarrowedArchBuild ? ' (single-architecture artifact)' : ' (universal artifact)'))
+
+minecraft {
+    mappings channel: 'official', version: minecraftVersion
+    accessTransformer = file('src/main/resources/META-INF/accesstransformer.cfg')
+    runs {
+        configureEach {
+            workingDirectory rootProject.file('run')
+        }
+        client {
+            mods {
+                rtx_remix_renderer {
+                    source sourceSets.main
+                }
+            }
+        }
+    }
+}
+
+// Minecraft 1.20.1 Forge runs SRG-named members in production, so the
+// MixinGradle refmap stays in the mixin configs and the production JAR is
+// reobfuscated. Unlike the 1.21.1 Forge target, no refmap stripping applies.
+mixin {
+    add sourceSets.main, 'rtx-remix-renderer-refmap.json'
+    config 'rtx-remix-renderer.mixins.json'
+    config 'rtx-remix-renderer.vanilla-section.mixins.json'
+    config 'rtx-remix-renderer.forge.mixins.json'
+}
+
+repositories {
+    maven {
+        name = 'MinecraftForge'
+        url = 'https://maven.minecraftforge.net/'
+    }
+    maven {
+        name = 'Sponge'
+        url = 'https://repo.spongepowered.org/repository/maven-public/'
+    }
+}
+
+dependencies {
+    minecraft "net.minecraftforge:forge:${minecraftVersion}-${forgeVersion}"
+    implementation jarJar('io.github.llamalad7:mixinextras-forge:0.4.1') {
+        jarJar.ranged(it, '[0.4.1,)')
+    }
+    compileOnly 'io.github.llamalad7:mixinextras-common:0.4.1'
+    annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
+    annotationProcessor 'io.github.llamalad7:mixinextras-common:0.4.1'
+    testRuntimeOnly 'io.github.llamalad7:mixinextras-common:0.4.1'
+}
+
+jar {
+    manifest {
+        attributes(
+                'Implementation-Title': 'RTX Remix for Minecraft (Forge)',
+                'Implementation-Version': resolvedBuildVersion,
+                'MixinConfigs': 'rtx-remix-renderer.mixins.json,'
+                        + 'rtx-remix-renderer.vanilla-section.mixins.json,'
+                        + 'rtx-remix-renderer.forge.mixins.json'
+        )
+    }
+}
+
+tasks.named('jarJar') {
+    finalizedBy 'reobfJarJar'
+    from(rootProject.file('LICENSE')) {
+        into 'META-INF'
+    }
+    from(rootProject.file('NOTICE')) {
+        into 'META-INF'
+    }
+    from(rootProject.file('THIRD_PARTY_NOTICES.md')) {
+        into 'META-INF'
+    }
+}
+
+tasks.named('jar', Jar) {
+    finalizedBy 'reobfJar'
+}
+
+tasks.named('build') {
+    dependsOn 'jarJar'
+}
+
+test {
+    // These tests instantiate Forge-patched Minecraft classes without a game
+    // bootstrap. The canonical behavior is covered by the shared suite; Forge's
+    // adapter suite must not pretend an uninitialized registry/config is a
+    // valid client environment.
+    exclude '**/RemixBlockDamagePassTest.class'
+    exclude '**/BlockLightRuleManagerTest.class'
+    // Calls Bootstrap.bootStrap(), which under Forge 47 starts NetworkHooks on
+    // an unlaunched EventBus; the shared Fabric suite covers this class.
+    exclude '**/ConfLayerDriverTest.class'
+}

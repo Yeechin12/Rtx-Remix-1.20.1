@@ -21,6 +21,13 @@
 #if defined(_M_X64)
 #include <intrin.h>
 #include <immintrin.h>
+
+#if defined(__clang__) && !defined(_MSC_VER)
+#include <cpuid.h>
+static inline void __cpuidex(int regs[4], int leaf, int subleaf) {
+    __cpuid_count(leaf, subleaf, regs[0], regs[1], regs[2], regs[3]);
+}
+#endif
 #elif defined(_M_ARM64)
 #include <arm64_neon.h>
 #endif
