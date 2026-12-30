@@ -90,6 +90,15 @@ dependencies {
     testRuntimeOnly 'io.github.llamalad7:mixinextras-common:0.4.1'
 }
 
+processResources {
+    // FML reads Implementation-Version only when META-INF/MANIFEST.MF is the
+    // first jar entry, which the packaged Zip does not preserve, so ${file.jarVersion}
+    // resolves to 0.0NONE. Bake the build version into mods.toml instead.
+    filesMatching('META-INF/mods.toml') {
+        expand(file: [jarVersion: resolvedBuildVersion])
+    }
+}
+
 jar {
     manifest {
         attributes(

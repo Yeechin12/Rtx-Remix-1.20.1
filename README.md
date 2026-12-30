@@ -24,6 +24,10 @@
 > - `versions/1.20.1/forge/src/main/resources/META-INF/accesstransformer.cfg`
 >   is the 1.20.1 SRG access transformer; `accesstransformer.mojmap.cfg` is the
 >   readable Mojmap counterpart.
+> - `remixbridge.dll` must not depend on MinGW runtime DLLs at load time: when
+>   building it with MinGW instead of MSVC, link statically (`-static`).
+>   Otherwise it imports `libwinpthread-1.dll`, which the runtime payload does
+>   not ship, and `System.load` fails with `Can't find dependent libraries`.
 > - Known gaps: mods that bypass the vanilla model / `VertexConsumer` path are
 >   not captured (for example Flywheel's instanced kinetic blocks from Create),
 >   and Embeddium / Oculus conflict with the chunk and render capture and must
