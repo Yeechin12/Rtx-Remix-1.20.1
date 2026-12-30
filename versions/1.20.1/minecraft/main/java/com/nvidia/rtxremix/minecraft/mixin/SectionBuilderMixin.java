@@ -58,7 +58,7 @@ public abstract class SectionBuilderMixin {
     /** The section this task rebuilds: the synthetic outer-instance field of the inner class. */
     @Shadow
     @Final
-    private ChunkRenderDispatcher.RenderChunk field_20839;
+    private ChunkRenderDispatcher.RenderChunk this$1;
 
     /** The region snapshot; still set at the head of {@code compile}, which clears it. */
     @Shadow
@@ -73,7 +73,7 @@ public abstract class SectionBuilderMixin {
             ChunkBufferBuilderPack buffers,
             CallbackInfoReturnable<?> cir) {
         SectionBuildCapture.begin(
-                SectionPos.of(field_20839.getOrigin()),
+                SectionPos.of(this$1.getOrigin()),
                 this.region,
                 Minecraft.getInstance().getBlockRenderer());
     }
@@ -115,6 +115,6 @@ public abstract class SectionBuilderMixin {
             float cameraZ,
             ChunkBufferBuilderPack buffers,
             CallbackInfoReturnable<?> cir) {
-        SectionBuildCapture.end(SectionPos.of(field_20839.getOrigin()));
+        SectionBuildCapture.end(SectionPos.of(this$1.getOrigin()));
     }
 }

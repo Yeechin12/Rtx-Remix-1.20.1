@@ -21,8 +21,15 @@ import org.spongepowered.asm.mixin.injection.ModifyArg;
  */
 @Mixin(ChunkRenderDispatcher.class)
 public abstract class BlockBufferBuilderPoolMixin {
+    private static final String rtxremix$INIT =
+            "<init>(Lnet/minecraft/client/multiplayer/ClientLevel;"
+                    + "Lnet/minecraft/client/renderer/LevelRenderer;"
+                    + "Ljava/util/concurrent/Executor;"
+                    + "ZLnet/minecraft/client/renderer/ChunkBufferBuilderPack;"
+                    + "I)V";
+
     @ModifyArg(
-            method = "<init>",
+            method = rtxremix$INIT,
             at = @At(value = "INVOKE", target = "Ljava/lang/Math;max(II)I", ordinal = 1),
             index = 1)
     private int rtxremix$capSectionBuilders(int poolSize) {

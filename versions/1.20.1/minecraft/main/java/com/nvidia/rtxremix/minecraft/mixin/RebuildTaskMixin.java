@@ -37,7 +37,7 @@ public abstract class RebuildTaskMixin {
 
     @Shadow
     @Final
-    private ChunkRenderDispatcher.RenderChunk field_20839;
+    private ChunkRenderDispatcher.RenderChunk this$1;
 
     private RenderChunkRegion rtxremix$consumed;
 
@@ -57,14 +57,17 @@ public abstract class RebuildTaskMixin {
 
     /**
      * The handler of the upload futures: {@code (compiledChunk, uploads, error) -> ...}, which
-     * publishes the compiled data. {@code method_23619} is the lambda's intermediary name.
+     * publishes the compiled data. Mixin's refmap does not remap lambda
+     * selectors, so list every runtime name: the official-mapping name used in
+     * development, the SRG name used by Forge production and the intermediary
+     * name used by Fabric production. Only one of them exists at a time.
      */
-    @Inject(method = "method_23619", at = @At("HEAD"))
+    @Inject(method = {"lambda$doTask$1", "m_234472_", "method_23619"}, at = @At("HEAD"), require = 0)
     private void rtxremix$onCompiledPublished(
             ChunkRenderDispatcher.CompiledChunk compiled,
             java.util.List<?> uploads,
             Throwable error,
             CallbackInfoReturnable<ChunkRenderDispatcher.ChunkTaskResult> cir) {
-        ((BuiltChunkCompiledHook) field_20839).rtxremix$onCompiled(compiled);
+        ((BuiltChunkCompiledHook) this$1).rtxremix$onCompiled(compiled);
     }
 }
