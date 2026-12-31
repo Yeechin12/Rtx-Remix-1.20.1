@@ -78,8 +78,17 @@ public final class FlywheelBridge {
     // Mixin entry points
     // ------------------------------------------------------------------
 
+    private static volatile boolean engineHookLogged;
+    private static volatile boolean drawHookLogged;
+
     /** Called at the head of {@code EngineImpl.render(RenderContext)}. */
     public static void onEngineRender(EngineImpl engine, RenderContext context) {
+        if (!engineHookLogged) {
+            engineHookLogged = true;
+            LOGGER.info("[flywheel] EngineImpl.render hook is live (origin={}, partialTick={})",
+                    engine == null ? "null" : engine.renderOrigin(),
+                    context == null ? "null" : context.partialTick());
+        }
         frameContext = context;
         if (engine == null || context == null) return;
         try {
@@ -107,6 +116,11 @@ public final class FlywheelBridge {
 
     /** Called at the head of {@code InstancedDrawManager.render(LightStorage, EnvironmentStorage)}. */
     public static void onDrawManagerRender(InstancedDrawManager manager, List<InstancedDraw> activeDraws) {
+        if (!drawHookLogged) {
+            drawHookLogged = true;
+            LOGGER.info("[flywheel] InstancedDrawManager.render hook is live ({} draws registered)",
+                    activeDraws == null ? -1 : activeDraws.size());
+        }
         if (activeDraws == null) return;
         INSTANCE.submit(activeDraws);
     }
@@ -138,24 +152,52 @@ public final class FlywheelBridge {
     private int materialFailureLogCount;
     private int meshFailureLogCount;
     private boolean summaryLogged;
+    private boolean submitLogged;
     private boolean createdSlotThisFrame;
+
+    private int guardLogMask;
+
+    private void logGuardOnce(int bit, String message) {
+        if ((guardLogMask & bit) != 0) return;
+        guardLogMask |= bit;
+        LOGGER.info("[flywheel] Bridge guard: {}", message);
+    }
 
     private void submit(List<InstancedDraw> activeDraws) {
         RemixRenderer renderer = MinecraftRuntime.renderer();
-        if (renderer == null || !renderer.isInitialized()) return;
+        if (renderer == null || !renderer.isInitialized()) {
+            logGuardOnce(1, "waiting for Remix renderer init");
+            return;
+        }
         RemixAPI api = renderer.getRemixApi();
-        if (api == null) return;
+        if (api == null) {
+            logGuardOnce(2, "Remix API not available yet");
+            return;
+        }
         if (!MinecraftRuntime.isRtxEnabled() || !MinecraftRuntime.isWorldEnabled()) {
+            logGuardOnce(4, "RTX capture or world capture disabled, hiding mirrored instances");
             hideAll(api);
             return;
         }
         RenderContext context = frameContext;
-        if (context == null) return;
+        if (context == null) {
+            logGuardOnce(8, "no frame context yet (engine render hook not seen)");
+            return;
+        }
         Object level = context.level();
-        if (level == null) return;
+        if (level == null) {
+            logGuardOnce(16, "render context has no level");
+            return;
+        }
         BlockTextureManager textures = BlockTextureManager.get();
-        if (textures == null || !textures.isInitialized()) return;
-        if (RemixMeshStore.get() == null || RemixInstanceStore.get() == null) return;
+        if (textures == null || !textures.isInitialized()) {
+            logGuardOnce(32, "block texture manager not initialized yet");
+            return;
+        }
+        if (RemixMeshStore.get() == null || RemixInstanceStore.get() == null) {
+            logGuardOnce(64, "Remix mesh/instance stores not ready yet");
+            return;
+        }
 
         if (level != activeLevel) {
             reset("world changed");
@@ -167,6 +209,10 @@ public final class FlywheelBridge {
         }
 
         frame++;
+        if (!submitLogged && !activeDraws.isEmpty()) {
+            submitLogged = true;
+            LOGGER.info("[flywheel] Processing {} Flywheel draw(s) this frame", activeDraws.size());
+        }
         for (int i = 0, n = activeDraws.size(); i < n; i++) {
             InstancedDraw draw = activeDraws.get(i);
             if (draw == null || draw.deleted()) continue;
@@ -462,7 +508,9 @@ public final class FlywheelBridge {
         errorLogCount = 0;
         materialFailureLogCount = 0;
         meshFailureLogCount = 0;
+        guardLogMask = 0;
         summaryLogged = false;
+        submitLogged = false;
         createdSlotThisFrame = false;
         LOGGER.debug("[flywheel] Bridge state reset ({})", reason);
     }
