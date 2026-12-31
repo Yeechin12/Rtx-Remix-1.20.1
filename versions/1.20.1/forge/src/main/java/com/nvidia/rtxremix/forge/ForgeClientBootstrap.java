@@ -91,6 +91,7 @@ final class ForgeClientBootstrap {
     }
 
     private static void onClientSetup(FMLClientSetupEvent event) {
+        com.nvidia.rtxremix.forge.flywheel.FlywheelCompat.bootstrap();
         event.enqueueWork(() -> MenuScreens.register(
                 CopperBeaconScreenHandler.TYPE, CopperBeaconScreen::new));
     }

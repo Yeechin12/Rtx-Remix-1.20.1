@@ -66,7 +66,44 @@ mixin {
     config 'rtx-remix-renderer.mixins.json'
     config 'rtx-remix-renderer.vanilla-section.mixins.json'
     config 'rtx-remix-renderer.forge.mixins.json'
+    config 'rtx-remix-renderer.flywheel.mixins.json'
 }
+
+// Flywheel 1.0.5 is shipped jar-in-jar inside Create (it is not published to a
+// Maven repository). The Flywheel visual bridge compiles against its classes
+// and mixes into them; the jar is never bundled into this mod. Builds either
+// find it in libs/ or extract the nested jar from a Create jar passed with
+// -PcreateJar=<path to create-1.20.1-*.jar>.
+def flywheelApiJar = file('libs/flywheel-forge-1.20.1-1.0.5.jar')
+tasks.register('extractFlywheelApiJar') {
+    outputs.file(flywheelApiJar)
+    onlyIf { !flywheelApiJar.exists() }
+    doLast {
+        def createJar = providers.gradleProperty('createJar').map { file(it) }.orNull
+        if (createJar == null || !createJar.exists()) {
+            throw new GradleException(
+                    "Missing ${flywheelApiJar}. Either place Flywheel's jar there or pass " +
+                    "-PcreateJar=<path to create-1.20.1-6.0.8.jar> so the nested " +
+                    "META-INF/jarjar/flywheel-forge-*.jar can be extracted from it.")
+        }
+        flywheelApiJar.parentFile.mkdirs()
+        def zip = new java.util.zip.ZipFile(createJar)
+        try {
+            def entry = zip.entries().find {
+                it.name.startsWith('META-INF/jarjar/flywheel-forge-') && it.name.endsWith('.jar')
+            }
+            if (entry == null) {
+                throw new GradleException("No nested Flywheel jar found inside ${createJar}")
+            }
+            zip.getInputStream(entry).withStream { input ->
+                flywheelApiJar.withOutputStream { output -> output << input }
+            }
+        } finally {
+            zip.close()
+        }
+    }
+}
+compileJava.dependsOn 'extractFlywheelApiJar'
 
 repositories {
     maven {
@@ -85,9 +122,13 @@ dependencies {
         jarJar.ranged(it, '[0.4.1,)')
     }
     compileOnly 'io.github.llamalad7:mixinextras-common:0.4.1'
+    // Compile-only view of Flywheel 1.0.5 (see extractFlywheelApiJar above).
+    compileOnly files(flywheelApiJar)
     annotationProcessor 'org.spongepowered:mixin:0.8.5:processor'
     annotationProcessor 'io.github.llamalad7:mixinextras-common:0.4.1'
     testRuntimeOnly 'io.github.llamalad7:mixinextras-common:0.4.1'
+    // Flywheel is present in the game when Create is installed; mirror that for unit tests.
+    testImplementation files(flywheelApiJar)
 }
 
 processResources {
@@ -106,7 +147,8 @@ jar {
                 'Implementation-Version': resolvedBuildVersion,
                 'MixinConfigs': 'rtx-remix-renderer.mixins.json,'
                         + 'rtx-remix-renderer.vanilla-section.mixins.json,'
-                        + 'rtx-remix-renderer.forge.mixins.json'
+                        + 'rtx-remix-renderer.forge.mixins.json,'
+                        + 'rtx-remix-renderer.flywheel.mixins.json'
         )
     }
 }
@@ -182,7 +224,8 @@ verifyPackageJarTask.configure {
             [
                 'rtx-remix-renderer.mixins.json',
                 'rtx-remix-renderer.vanilla-section.mixins.json',
-                'rtx-remix-renderer.forge.mixins.json'
+                'rtx-remix-renderer.forge.mixins.json',
+                'rtx-remix-renderer.flywheel.mixins.json'
             ].each { name ->
                 def entry = zip.getEntry(name)
                 if (entry == null) {

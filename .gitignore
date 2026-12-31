@@ -68,3 +68,6 @@ nrc_session_log.txt
 /rtxremix-java/**/*.class
 /rtxremix-java/**/*.jar
 /rtxremix-java/**/*.log
+
+# Compile-only Flywheel API jar extracted from Create (not redistributed)
+versions/1.20.1/forge/libs/

@@ -28,10 +28,32 @@
 >   building it with MinGW instead of MSVC, link statically (`-static`).
 >   Otherwise it imports `libwinpthread-1.dll`, which the runtime payload does
 >   not ship, and `System.load` fails with `Can't find dependent libraries`.
-> - Known gaps: mods that bypass the vanilla model / `VertexConsumer` path are
->   not captured (for example Flywheel's instanced kinetic blocks from Create),
->   and Embeddium / Oculus conflict with the chunk and render capture and must
->   be removed.
+> - **Flywheel bridge (Create and other Flywheel 1.0 mods)**: Flywheel draws
+>   its instanced visuals with custom shaders, bypassing the vanilla model /
+>   `VertexConsumer` paths, so those blocks used to be invisible under Remix.
+>   `versions/1.20.1/forge/.../flywheel/` now mirrors them into the Remix scene:
+>   small mixins on Flywheel's `EngineImpl` / `InstancedDrawManager` expose the
+>   per-frame render origin and time plus every active draw (pooled mesh,
+>   material, instancer). Each unique Flywheel mesh is converted once into a
+>   Remix mesh (vertices read through `Mesh.write`, atlas sprite bounds recovered
+>   from each UV, triangle winding flipped to Remix's convention), each
+>   Flywheel material maps to the block-atlas layer material matching its
+>   cutout/translucency, and each visible instance gets a retained Remix
+>   instance whose 3x4 transform is decoded from the instance layout and updated
+>   while it moves (rotating shafts/gears/cogwheels, water wheels, belts, ...).
+>   The bridge is inactive, and its mixins are skipped, when Flywheel is not
+>   installed (`rtx-remix-renderer.flywheel.mixins.json`, `required: false`).
+>   Known limitations: per-instance tint colour and UV scroll (belts/scroll
+>   textures) are not applied, Flywheel materials whose texture is not the block
+>   atlas (e.g. render-type line/wireframe shaders) are skipped, and Flywheel's
+>   crumbled-block overlay is not mirrored. The bridge compiles against
+>   Flywheel 1.0.5 but never bundles it: place `flywheel-forge-1.20.1-1.0.5.jar`
+>   in `versions/1.20.1/forge/libs/` or build with
+>   `-PcreateJar=<path to create-1.20.1-6.0.8.jar>` so the nested jar-in-jar copy
+>   is extracted at build time.
+> - Other known gaps: mods that bypass the vanilla model / `VertexConsumer` path
+>   with their own GL pipeline are still not captured, and Embeddium / Oculus
+>   conflict with the chunk and render capture and must be removed.
 > - The Lightfix mesh/material switches are wired on Forge as on Fabric, but
 >   its shader side only takes effect with the patched runtime produced by
 >   `lightfix/build_patched_runtime.py`; the stock runtime shipped in the

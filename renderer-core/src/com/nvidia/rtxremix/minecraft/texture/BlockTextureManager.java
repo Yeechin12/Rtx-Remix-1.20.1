@@ -110,6 +110,18 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     private float terrainEmissionMultiplier = DEFAULT_TERRAIN_EMISSION_MULTIPLIER;
     private float appliedTerrainEmissionMultiplier = DEFAULT_TERRAIN_EMISSION_MULTIPLIER;
     private boolean terrainEmissionMaterialsInitialized;
+    /**
+     * Bumped whenever the atlas or its materials are rebuilt ({@link #initialize()}
+     * success, {@link #cleanup()}). Consumers that cache atlas materials or meshes
+     * built against them must drop those caches when it changes.
+     */
+    private int revision;
+
+    /** Sprite rectangle lookup grid (atlas pixels); see {@link #spriteAtUv(float, float)}. */
+    private static final int SPRITE_GRID_CELL = 8;
+    private int[][] spriteGridCells;
+    private int spriteGridW;
+    private int spriteGridH;
 
     /** Per-sprite data: UV bounds (from Minecraft), texture handles, PBR flags. */
     public static final class SpriteEntry implements TerrainTexturePolicy.SpriteFacts {
@@ -232,6 +244,8 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
             initialized = true;
             terrainEmissionMaterialsInitialized = true;
+            spriteGridCells = null;
+            revision++;
         } catch (Exception e) {
             LOGGER.error("Init failed", e);
             initFailed = true;
@@ -1366,6 +1380,98 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
             }
         }
         albedoRGBA = null; initialized = false;
+        spriteGridCells = null;
+        spriteGridW = 0;
+        spriteGridH = 0;
+        revision++;
+    }
+
+    // ====================================================================
+    //  Sprite lookup for non-terrain meshes
+    // ====================================================================
+
+    /** Revision of the atlas contents/materials; see {@link #revision}. */
+    public int revision() {
+        return revision;
+    }
+
+    /**
+     * Returns the atlas sprite whose rectangle contains the given atlas-space UV,
+     * or null when the UV lies outside every sprite or outside {@code [0, 1]}.
+     * Used by consumers that only know the atlas UVs of a quad (for example
+     * Flywheel meshes) and need the per-vertex texcoord bounds Remix expects.
+     */
+    public SpriteEntry spriteAtUv(float u, float v) {
+        if (sprites.isEmpty() || atlasW <= 0 || atlasH <= 0) return null;
+        if (!(u >= 0f && u <= 1f && v >= 0f && v <= 1f)) return null;
+        if (spriteGridCells == null) buildSpriteGrid();
+        if (spriteGridCells == null) return null;
+        int px = (int) (u * atlasW);
+        int py = (int) (v * atlasH);
+        SpriteEntry hit = spriteAtPixel(px, py);
+        if (hit != null) return hit;
+        // A UV on a sprite's right/bottom edge rounds into the next pixel.
+        if (px > 0) {
+            hit = spriteAtPixel(px - 1, py);
+            if (hit != null) return hit;
+        }
+        if (py > 0) {
+            hit = spriteAtPixel(px, py - 1);
+            if (hit != null) return hit;
+        }
+        if (px > 0 && py > 0) {
+            return spriteAtPixel(px - 1, py - 1);
+        }
+        return null;
+    }
+
+    private SpriteEntry spriteAtPixel(int px, int py) {
+        if (px < 0) px = 0;
+        if (py < 0) py = 0;
+        if (px >= atlasW) px = atlasW - 1;
+        if (py >= atlasH) py = atlasH - 1;
+        int cx = px / SPRITE_GRID_CELL;
+        int cy = py / SPRITE_GRID_CELL;
+        if (cx >= spriteGridW || cy >= spriteGridH) return null;
+        int[] candidates = spriteGridCells[cy * spriteGridW + cx];
+        if (candidates == null) return null;
+        for (int index : candidates) {
+            SpriteEntry se = sprites.get(index);
+            if (px >= se.pixX && px < se.pixX + se.pixW
+                    && py >= se.pixY && py < se.pixY + se.pixH) {
+                return se;
+            }
+        }
+        return null;
+    }
+
+    private void buildSpriteGrid() {
+        int gw = Math.max(1, (atlasW + SPRITE_GRID_CELL - 1) / SPRITE_GRID_CELL);
+        int gh = Math.max(1, (atlasH + SPRITE_GRID_CELL - 1) / SPRITE_GRID_CELL);
+        int[][] cells = new int[gw * gh][];
+        for (int i = 0; i < sprites.size(); i++) {
+            SpriteEntry se = sprites.get(i);
+            int x0 = Math.max(0, se.pixX / SPRITE_GRID_CELL);
+            int y0 = Math.max(0, se.pixY / SPRITE_GRID_CELL);
+            int x1 = Math.min(gw - 1, (se.pixX + se.pixW - 1) / SPRITE_GRID_CELL);
+            int y1 = Math.min(gh - 1, (se.pixY + se.pixH - 1) / SPRITE_GRID_CELL);
+            for (int cy = y0; cy <= y1; cy++) {
+                for (int cx = x0; cx <= x1; cx++) {
+                    int cell = cy * gw + cx;
+                    int[] existing = cells[cell];
+                    if (existing == null) {
+                        cells[cell] = new int[] { i };
+                    } else {
+                        int[] grown = Arrays.copyOf(existing, existing.length + 1);
+                        grown[existing.length] = i;
+                        cells[cell] = grown;
+                    }
+                }
+            }
+        }
+        spriteGridW = gw;
+        spriteGridH = gh;
+        spriteGridCells = cells;
     }
 
     /**
