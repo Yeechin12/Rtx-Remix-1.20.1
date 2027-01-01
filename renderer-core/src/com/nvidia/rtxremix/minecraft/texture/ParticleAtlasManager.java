@@ -77,7 +77,13 @@ public class ParticleAtlasManager {
 
             byte[] albedoRGBA = atlas.albedoRgba;
 
-            int pixels = atlasW * atlasH;
+            long pixelCount = (long) atlasW * atlasH;
+            if (pixelCount > Integer.MAX_VALUE / 4
+                    || albedoRGBA == null || albedoRGBA.length < pixelCount * 4) {
+                throw new IllegalStateException("Particle atlas " + atlasW + "x"
+                        + atlasH + " does not fit its pixel buffer");
+            }
+            int pixels = (int) pixelCount;
             byte[] normalAtlas    = new byte[pixels * 4];
             byte[] heightAtlas    = new byte[pixels];
             byte[] roughnessAtlas = new byte[pixels];
@@ -153,7 +159,7 @@ public class ParticleAtlasManager {
 
             if (albedoTex == null) {
                 LOGGER.error("Failed to upload particle atlas albedo, aborting");
-                initFailed = true;
+                rollbackFailedInit();
                 return;
             }
 
@@ -162,7 +168,7 @@ public class ParticleAtlasManager {
 
             if (material == null) {
                 LOGGER.error("Failed to create particle material(s)");
-                initFailed = true;
+                rollbackFailedInit();
                 return;
             }
 
@@ -173,8 +179,18 @@ public class ParticleAtlasManager {
 
         } catch (Exception e) {
             LOGGER.error("Particle atlas init failed", e);
-            initFailed = true;
+            rollbackFailedInit();
         }
+    }
+
+    /** Destroys whatever a failed initialize built and latches the failure. */
+    private void rollbackFailedInit() {
+        try {
+            cleanup();
+        } catch (RuntimeException cleanupFailure) {
+            LOGGER.error("Failed to roll back particle atlas init", cleanupFailure);
+        }
+        initFailed = true;
     }
 
     private RemixMaterial buildOpaqueMaterial(RemixTexture albedo, RemixTexture normal,
@@ -201,7 +217,10 @@ public class ParticleAtlasManager {
         return registerMaterial(mb.opaqueExt(ob.build()).build());
     }
 
-    public RemixMaterial getMaterial()  { return material; }
+    public RemixMaterial getMaterial() {
+        return initFailed || material == null || material.isDeleted()
+                ? null : material;
+    }
     public boolean isInitialized()     { return initialized; }
 
     private RemixTexture uploadTexture(String name, byte[] data, int w, int h, int fmt, int purpose) {
@@ -234,17 +253,41 @@ public class ParticleAtlasManager {
     }
 
     public void cleanup() {
-        for (RemixMaterial mat : managedMaterials)
-            if (!mat.isDeleted()) mat.destroy();
-        managedMaterials.clear();
-
-        for (RemixTexture tex : managedTextures)
-            if (!tex.isDeleted()) tex.destroy();
-        managedTextures.clear();
-
+        RuntimeException failure = null;
+        for (RemixMaterial mat : new ArrayList<>(managedMaterials)) {
+            try {
+                if (!mat.isDeleted()) mat.destroy();
+                managedMaterials.remove(mat);
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            }
+        }
+        for (RemixTexture tex : new ArrayList<>(managedTextures)) {
+            try {
+                if (!tex.isDeleted()) tex.destroy();
+                managedTextures.remove(tex);
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            }
+        }
         material = null;
         initialized = false;
         initFailed = false;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static RuntimeException accumulate(
+            RuntimeException failure, RuntimeException exception) {
+        if (exception == null) {
+            return failure;
+        }
+        if (failure == null) {
+            return exception;
+        }
+        failure.addSuppressed(exception);
+        return failure;
     }
 
     public interface ParticleAtlasSource {

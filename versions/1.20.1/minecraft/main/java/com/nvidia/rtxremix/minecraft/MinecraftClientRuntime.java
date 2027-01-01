@@ -24,7 +24,6 @@ import com.nvidia.rtxremix.minecraft.settings.RtxSettings;
 import com.nvidia.rtxremix.minecraft.settings.RtxSettingsFactory;
 import com.nvidia.rtxremix.minecraft.settings.RtxSettingsStore;
 import com.nvidia.rtxremix.minecraft.terrain.ClientLightSnapshotPolicy;
-import com.nvidia.rtxremix.minecraft.terrain.LocalChunkBatchPacing;
 import com.nvidia.rtxremix.minecraft.terrain.NeighbourReflagFilter;
 import com.nvidia.rtxremix.minecraft.terrain.SkyLightSurfaceScanPolicy;
 import com.nvidia.rtxremix.minecraft.texture.AtlasAnimationForwarder;
@@ -91,7 +90,6 @@ public final class MinecraftClientRuntime implements MinecraftRuntime.Host {
         TracyGCListener.install();
         MinecraftRuntime.LOGGER.info(NeighbourReflagFilter.effectiveStateLine());
         MinecraftRuntime.LOGGER.info(ClientLightSnapshotPolicy.effectiveStateLine());
-        MinecraftRuntime.LOGGER.info(LocalChunkBatchPacing.effectiveStateLine());
         MinecraftRuntime.LOGGER.info(SkyLightSurfaceScanPolicy.effectiveStateLine());
         Path dll = RemixRenderer.runtimeDll(
                 MinecraftPlatform.services().gameDirectory());

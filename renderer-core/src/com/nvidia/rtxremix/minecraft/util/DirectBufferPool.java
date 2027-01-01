@@ -11,6 +11,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.Buffer;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -76,6 +78,8 @@ public final class DirectBufferPool {
         }
     };
     private static volatile Allocator allocator = detectAllocator();
+    /** Serializes allocator swaps against allocation reservations (see setAllocator). */
+    private static final Object ALLOCATOR_LOCK = new Object();
 
     static {
         for (int i = 0; i < BIN_COUNT; i++) {
@@ -95,10 +99,16 @@ public final class DirectBufferPool {
      */
     public static void setAllocator(Allocator value) {
         if (value == null) throw new NullPointerException("value");
-        if (allocatedBytes.get() != 0) {
-            throw new IllegalStateException("Direct buffer allocator changed after first use");
+        synchronized (ALLOCATOR_LOCK) {
+            // allocate() reserves its bytes under this lock before allocating, so a
+            // concurrent first allocation either reserves first (and this throws) or
+            // captures the new allocator; it can never allocate from the old one
+            // after the swap and later be freed by the new one.
+            if (allocatedBytes.get() != 0) {
+                throw new IllegalStateException("Direct buffer allocator changed after first use");
+            }
+            allocator = value;
         }
-        allocator = value;
     }
 
     private static Allocator detectAllocator() {
@@ -134,18 +144,48 @@ public final class DirectBufferPool {
 
     private static void ensurePrewarmed() {
         if (!prewarmed.compareAndSet(false, true)) return;
-        for (int order = 18; order <= 23; order++) {
-            ConcurrentLinkedQueue<ByteBuffer> bin = BINS[order - MIN_ORDER];
-            for (int j = 0; j < PREWARM_PER_BIN; j++) {
-                long after = pooledBytes.addAndGet(1L << order);
-                if (after <= MAX_POOLED_BYTES) {
-                    ByteBuffer buf = allocate(1 << order);
+        List<ByteBuffer> added = new ArrayList<>();
+        try {
+            for (int order = 18; order <= 23; order++) {
+                ConcurrentLinkedQueue<ByteBuffer> bin = BINS[order - MIN_ORDER];
+                for (int j = 0; j < PREWARM_PER_BIN; j++) {
+                    long after = pooledBytes.addAndGet(1L << order);
+                    if (after > MAX_POOLED_BYTES) {
+                        pooledBytes.addAndGet(-(1L << order));
+                        continue;
+                    }
+                    ByteBuffer buf;
+                    try {
+                        buf = allocate(1 << order);
+                    } catch (RuntimeException e) {
+                        pooledBytes.addAndGet(-(1L << order));
+                        throw e;
+                    }
                     owned.put(new IdentityKey(buf), IDLE);
+                    added.add(buf);
                     bin.offer(buf);
-                } else {
-                    pooledBytes.addAndGet(-(1L << order));
                 }
             }
+        } catch (RuntimeException e) {
+            // Roll the whole attempt back so a later acquire retries the prewarm
+            // instead of running forever with half the seed and skewed accounting.
+            // A buffer a concurrent acquire already took is in flight and is left
+            // alone; its pooledBytes were already subtracted when it was polled.
+            for (ByteBuffer buf : added) {
+                int order = orderFor(buf.capacity());
+                if (BINS[order - MIN_ORDER].remove(buf)
+                        && owned.remove(new IdentityKey(buf), IDLE)) {
+                    pooledBytes.addAndGet(-buf.capacity());
+                    allocatedBytes.addAndGet(-buf.capacity());
+                    try {
+                        allocator.free(buf);
+                    } catch (RuntimeException freeError) {
+                        e.addSuppressed(freeError);
+                    }
+                }
+            }
+            prewarmed.set(false);
+            throw e;
         }
     }
 
@@ -154,9 +194,14 @@ public final class DirectBufferPool {
     /**
      * Returns a direct ByteBuffer with at least {@code minBytes} capacity,
      * little-endian, position at 0 and limit at capacity. The actual capacity
-     * is rounded up to the next power-of-2 size class.
+     * is rounded up to the next power-of-2 size class. A zero request returns
+     * the smallest class (several callers size buffers from a possibly empty
+     * array); a negative request is a caller bug and throws.
      */
     public static ByteBuffer acquire(int minBytes) {
+        if (minBytes < 0) {
+            throw new IllegalArgumentException("Direct buffer size must not be negative: " + minBytes);
+        }
         ensurePrewarmed();
         int order = orderFor(minBytes);
         if (order > MAX_ORDER) {
@@ -167,8 +212,10 @@ public final class DirectBufferPool {
         if (buf != null) {
             pooledBytes.addAndGet(-buf.capacity());
             owned.put(new IdentityKey(buf), IN_FLIGHT);
+            // The previous owner may have changed the byte order; the documented
+            // little-endian promise must hold for reused buffers too.
             buf.clear();
-            return buf;
+            return buf.order(ByteOrder.LITTLE_ENDIAN);
         }
         return allocate(1 << order);
     }
@@ -216,15 +263,29 @@ public final class DirectBufferPool {
     }
 
     private static ByteBuffer allocate(int bytes) {
-        ByteBuffer buf = allocator.allocate(bytes);
+        Allocator current;
+        synchronized (ALLOCATOR_LOCK) {
+            current = allocator;
+            // Reserve before allocating so setAllocator cannot swap underneath us.
+            allocatedBytes.addAndGet(bytes);
+        }
+        ByteBuffer buf;
+        try {
+            buf = current.allocate(bytes);
+        } catch (RuntimeException e) {
+            allocatedBytes.addAndGet(-bytes);
+            throw e;
+        }
         owned.put(new IdentityKey(buf), IN_FLIGHT);
-        allocatedBytes.addAndGet(bytes);
         return buf.order(ByteOrder.LITTLE_ENDIAN);
     }
 
     private static void free(ByteBuffer buf) {
         if (owned.remove(new IdentityKey(buf)) != null) {
             allocatedBytes.addAndGet(-buf.capacity());
+            // The allocator cannot have been swapped while this buffer was live
+            // (setAllocator requires zero allocated bytes), so the current
+            // allocator is the one that allocated it.
             allocator.free(buf);
         }
     }

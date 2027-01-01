@@ -34,6 +34,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import zipfile
 
 TARGET = "1.20.1"
@@ -137,20 +138,8 @@ def changes_text(renamed, dropped):
     return "\n".join(lines)
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("source", help="RTX Remix Materials pack zip for Minecraft 1.21.1")
-    ap.add_argument("dest", help="zip to write for Minecraft " + TARGET)
-    ap.add_argument("--vanilla-jar", help="Minecraft %s client jar (found automatically when omitted)" % TARGET)
-    args = ap.parse_args()
-    if os.path.abspath(args.source) == os.path.abspath(args.dest):
-        sys.exit("dest must not be the source")
-
-    vanilla = zipfile.ZipFile(find_vanilla_jar(args.vanilla_jar))
-    src = zipfile.ZipFile(args.source)
-    kept, dropped, renamed, scale = plan(src, set(vanilla.namelist()), vanilla)
-
-    with zipfile.ZipFile(args.dest, "w", zipfile.ZIP_DEFLATED) as out_zip:
+def write_pack(src, kept, renamed, dropped, dest):
+    with zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED) as out_zip:
         def put(info, out_name, data):
             zi = zipfile.ZipInfo(out_name, date_time=info.date_time)
             zi.compress_type = zipfile.ZIP_DEFLATED
@@ -164,7 +153,14 @@ def main():
             if n == "pack.mcmeta":
                 meta = json.loads(src.read(n).decode("utf-8"))
                 meta["pack"]["pack_format"] = TARGET_PACK_FORMAT
-                meta["pack"]["description"] = meta["pack"].get("description", "") + " (converted for Minecraft %s)" % TARGET
+                # A range written for the source version would contradict pack_format 15; 1.20.1
+                # reads the single format, so the range goes.
+                meta["pack"].pop("supported_formats", None)
+                # description may be a text component (dict/list), not only a string; only a string
+                # gets the suffix, a component is left exactly as the pack wrote it.
+                description = meta["pack"].get("description", "")
+                if isinstance(description, str):
+                    meta["pack"]["description"] = description + " (converted for Minecraft %s)" % TARGET
                 put(info, n, (json.dumps(meta, indent=4) + "\n").encode("utf-8"))
             elif n == "README.txt":
                 text = src.read(n).decode("utf-8").replace("Minecraft Java Edition 1.21.1", "Minecraft Java Edition " + TARGET)
@@ -173,6 +169,35 @@ def main():
                 put(info, n, src.read(n))
         for info, out_name in kept:
             put(info, out_name, src.read(info.filename))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("source", help="RTX Remix Materials pack zip for Minecraft 1.21.1")
+    ap.add_argument("dest", help="zip to write for Minecraft " + TARGET)
+    ap.add_argument("--vanilla-jar", help="Minecraft %s client jar (found automatically when omitted)" % TARGET)
+    args = ap.parse_args()
+    if os.path.abspath(args.source) == os.path.abspath(args.dest):
+        sys.exit("dest must not be the source")
+
+    vanilla = zipfile.ZipFile(find_vanilla_jar(args.vanilla_jar))
+    src = zipfile.ZipFile(args.source)
+    kept, dropped, renamed, scale = plan(src, set(vanilla.namelist()), vanilla)
+
+    # Write beside the destination and rename over it, so a failure mid-conversion (a malformed
+    # pack.mcmeta, a full disk) never leaves a half-written zip where a good pack was expected.
+    dest_dir = os.path.dirname(os.path.abspath(args.dest))
+    fd, tmp_dest = tempfile.mkstemp(prefix=".convert-materials-", suffix=".zip", dir=dest_dir)
+    os.close(fd)
+    try:
+        write_pack(src, kept, renamed, dropped, tmp_dest)
+        os.replace(tmp_dest, args.dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_dest)
+        except OSError:
+            pass
+        raise
 
     print("source      : %s" % args.source)
     print("vanilla jar : %s" % vanilla.filename)

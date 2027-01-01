@@ -15,6 +15,7 @@ import java.util.function.Supplier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.block.model.BakedQuad;
+import net.minecraft.client.renderer.chunk.RenderChunkRegion;
 import net.minecraft.client.renderer.texture.TextureAtlas;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
 import net.minecraft.client.resources.model.BakedModel;
@@ -86,7 +87,14 @@ public final class ForgeTerrainHooks implements MinecraftTerrainHooks.Hooks {
             BlockPos pos,
             Supplier<RandomSource> random,
             Predicate<Direction> cullTest) {
-        ModelData modelData = model.getModelData(world, pos, state, ModelData.EMPTY);
+        // Forge seeds getModelData with the block entity's cached ModelData
+        // from the render region; an empty seed degrades models that read
+        // block-entity properties to their default appearance.
+        ModelData seed = world instanceof RenderChunkRegion region
+                ? region.getModelData(pos)
+                : ModelData.EMPTY;
+        ModelData modelData = model.getModelData(
+                world, pos, state, seed != null ? seed : ModelData.EMPTY);
         RandomSource source = random.get();
         ChunkRenderTypeSet renderTypes =
                 model.getRenderTypes(state, source, modelData);
@@ -150,7 +158,7 @@ public final class ForgeTerrainHooks implements MinecraftTerrainHooks.Hooks {
             Method method = type.getMethod(name, parameterTypes);
             return !FORGE_BAKED_MODEL_INTERFACE.equals(
                     method.getDeclaringClass().getName());
-        } catch (NoSuchMethodException ignored) {
+        } catch (NoSuchMethodException | LinkageError ignored) {
             return false;
         }
     }

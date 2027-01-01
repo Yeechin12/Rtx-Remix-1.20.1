@@ -100,8 +100,38 @@ public final class RtxSetting<T> {
 
     public T get() { return getter.get(); }
 
+    /**
+     * Pushes a value to the live system, clamped to the declared min/max first so
+     * no caller (slider, settings file, reset) can drive the live value out of
+     * range. A NaN float is rejected rather than clamped, because it has no
+     * meaningful position in the range.
+     */
     public void apply(T value) {
-        applier.accept(onStep(value));
+        applier.accept(onStep(clamped(value)));
+    }
+
+    @SuppressWarnings("unchecked")
+    private T clamped(T value) {
+        if (kind == Kind.INT) {
+            int v = (Integer) value;
+            return (T) Integer.valueOf((int) Math.max(min, Math.min(max, v)));
+        }
+        if (kind == Kind.FLOAT) {
+            double v = (Double) value;
+            if (Double.isNaN(v)) {
+                throw new IllegalArgumentException("Setting " + id + " does not accept NaN");
+            }
+            return (T) Double.valueOf(Math.max(min, Math.min(max, v)));
+        }
+        return value;
+    }
+
+    /** Whether two values are the same live value (float-backed precision for FLOAT). */
+    boolean valuesEqual(T a, T b) {
+        if (kind == Kind.FLOAT) {
+            return Float.compare(((Number) a).floatValue(), ((Number) b).floatValue()) == 0;
+        }
+        return Objects.equals(a, b);
     }
 
     @SuppressWarnings("unchecked")
@@ -114,7 +144,7 @@ public final class RtxSetting<T> {
 
     public void reset() {
         if (!isDefault()) {
-            applier.accept(defaultValue);
+            apply(defaultValue);
         }
     }
 
@@ -123,15 +153,10 @@ public final class RtxSetting<T> {
     }
 
     public boolean isDefaultValue(T value) {
-        if (kind == Kind.FLOAT) {
-            // FLOAT settings ultimately feed float-backed renderer values.
-            // Normalize both sides to that precision so a JSON value such as
-            // 0.45 matches a default captured by widening 0.45f to double.
-            return Float.compare(
-                    ((Number) value).floatValue(),
-                    ((Number) defaultValue).floatValue()) == 0;
-        }
-        return Objects.equals(value, defaultValue);
+        // FLOAT settings ultimately feed float-backed renderer values; valuesEqual
+        // normalizes both sides to that precision so a JSON value such as 0.45
+        // matches a default captured by widening 0.45f to double.
+        return valuesEqual(value, defaultValue);
     }
 
     public boolean inRange(double numeric) {

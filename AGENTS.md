@@ -121,13 +121,17 @@ excluded. See
 
 The mod needs the native runtime, not only Java code, and `NativeExtractor`
 unpacks the bundled payload on first launch, version or architecture change,
-or when `remix-sdk/` or its `d3d9.dll` is missing. Deleting
-`.rtx-remix-version` also forces full re-extraction. Full extraction replaces
+or when any file the bundled SDK tree ships (the bridge, `d3d9.dll`, and its
+dependencies) is missing or empty under `remix-sdk/`; the checklist is
+derived from the extraction source tree itself, so no hand-kept list can
+drift from the package. Deleting `.rtx-remix-version` also forces full
+re-extraction. Full extraction replaces
 the mod-owned `remix-sdk/`, `rtx.conf`, and the shipped runtime textures in
 `textures/`, leaving anything else in that folder alone, so a JAR installed
-without the release installer is complete. With a matching marker and runtime
-present, launch restores a missing `rtx.conf`, a missing runtime texture, and
-any missing shipped files under `rtx-remix/` without replacing existing files. The `rtx-remix/` payload
+without the release installer is complete. With a matching marker and every
+shipped SDK file present and non-empty, launch restores a missing
+`rtx.conf`, a missing runtime texture, and any missing shipped files under
+`rtx-remix/` without replacing existing files. The `rtx-remix/` payload
 is author-owned: an existing file is replaced only when its content is a
 version of that file that has shipped, so an untouched old default takes the
 current one and edited confs are never overwritten, even during full

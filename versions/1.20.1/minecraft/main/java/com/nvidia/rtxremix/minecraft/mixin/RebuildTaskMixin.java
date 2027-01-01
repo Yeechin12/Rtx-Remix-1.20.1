@@ -4,6 +4,7 @@
  */
 package com.nvidia.rtxremix.minecraft.mixin;
 
+import com.nvidia.rtxremix.minecraft.MinecraftRuntime;
 import com.nvidia.rtxremix.minecraft.terrain.BuiltChunkCompiledHook;
 import com.nvidia.rtxremix.minecraft.terrain.capture.RegionSnapshotRelease;
 import java.util.concurrent.CompletableFuture;
@@ -41,6 +42,14 @@ public abstract class RebuildTaskMixin {
 
     private RenderChunkRegion rtxremix$consumed;
 
+    /**
+     * The lambda injection below is require = 0 across three runtime names, so a name mismatch on some
+     * loader/mapping would disable it silently. The first hit logs once, which makes its absence from a
+     * log positive evidence the injection never landed.
+     */
+    private static final java.util.concurrent.atomic.AtomicBoolean rtxremix$compiledHookLogged =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
     @Inject(method = "doTask", at = @At("HEAD"))
     private void rtxremix$captureRegion(ChunkBufferBuilderPack buffers, CallbackInfoReturnable<CompletableFuture<ChunkRenderDispatcher.ChunkTaskResult>> cir) {
         rtxremix$consumed = region;
@@ -68,6 +77,15 @@ public abstract class RebuildTaskMixin {
             java.util.List<?> uploads,
             Throwable error,
             CallbackInfoReturnable<ChunkRenderDispatcher.ChunkTaskResult> cir) {
+        if (rtxremix$compiledHookLogged.compareAndSet(false, true)) {
+            MinecraftRuntime.LOGGER.info("Section compiled hook active (RebuildTask upload handler)");
+        }
+        if (error != null || compiled == null) {
+            // The upload failed or was cancelled: vanilla does not publish this compiled data as the
+            // section's current state, so block-entity presence and empty-section removal must not be
+            // updated from it either. (compiled can also be null here, which onCompiled cannot take.)
+            return;
+        }
         ((BuiltChunkCompiledHook) this$1).rtxremix$onCompiled(compiled);
     }
 }

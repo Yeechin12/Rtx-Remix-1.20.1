@@ -21,6 +21,7 @@ import net.minecraftforge.client.model.data.ModelData;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -31,14 +32,26 @@ abstract class WeightedBakedModelForgeMixin implements ForgeModelComposition {
     @Shadow @Final private int totalWeight;
     @Shadow @Final private List<WeightedEntry.Wrapper<BakedModel>> list;
 
+    // list is final, so the answer never changes; cache it instead of
+    // rescanning every child for every block in a section. Section workers
+    // may race to fill it, which is harmless: they compute the same value.
+    @Unique private Boolean rtxremix$customChildrenCache;
+
     @Override
     public boolean rtxremix$hasCustomChildren() {
+        Boolean cached = rtxremix$customChildrenCache;
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = false;
         for (WeightedEntry.Wrapper<BakedModel> entry : list) {
             if (ForgeTerrainHooks.requiresExtendedModel(entry.getData())) {
-                return true;
+                result = true;
+                break;
             }
         }
-        return false;
+        rtxremix$customChildrenCache = result;
+        return result;
     }
 
     @Inject(

@@ -27,9 +27,11 @@ public final class ForgeNetworking {
             // installing this mod does not lock the client out of servers
             // that do not run it; peers with the channel must match PROTOCOL.
             version -> PROTOCOL.equals(version)
-                    || NetworkRegistry.ABSENT.equals(version),
+                    || NetworkRegistry.ABSENT.equals(version)
+                    || NetworkRegistry.ACCEPTVANILLA.equals(version),
             version -> PROTOCOL.equals(version)
-                    || NetworkRegistry.ABSENT.equals(version));
+                    || NetworkRegistry.ABSENT.equals(version)
+                    || NetworkRegistry.ACCEPTVANILLA.equals(version));
 
     private ForgeNetworking() {
     }

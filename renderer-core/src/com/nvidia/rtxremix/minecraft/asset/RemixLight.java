@@ -36,7 +36,7 @@ public class RemixLight extends RemixAssetBase {
     public void draw(RemixAPI api) {
         rwLock.readLock().lock();
         try {
-            if (handle != 0 && deletionFlag == DeletionReason.NOT_DELETED)
+            if (handle > 0 && deletionFlag == DeletionReason.NOT_DELETED)
                 api.drawLightInstance(handle);
         } finally {
             rwLock.readLock().unlock();
@@ -44,10 +44,13 @@ public class RemixLight extends RemixAssetBase {
     }
 
     /**
-     * Lock-free draw for render-thread-only hot paths.
+     * Lock-free draw for render-thread-only hot paths. {@link #update} and
+     * {@link #destroy()} must run on that same thread; a concurrent update could
+     * otherwise swap the handle between the check and the draw. Use {@link #draw}
+     * when that confinement does not hold.
      */
     public void drawFast(RemixAPI api) {
-        if (handle != 0 && deletionFlag == DeletionReason.NOT_DELETED)
+        if (handle > 0 && deletionFlag == DeletionReason.NOT_DELETED)
             api.drawLightInstance(handle);
     }
 
@@ -59,11 +62,15 @@ public class RemixLight extends RemixAssetBase {
     void update(RemixAPI api, LightInfo newInfo) {
         rwLock.writeLock().lock();
         try {
-            if (handle == 0 || deletionFlag != DeletionReason.NOT_DELETED)
+            if (handle <= 0 || deletionFlag != DeletionReason.NOT_DELETED)
                 throw new IllegalStateException("Cannot update a light that is not alive");
+            if (newInfo == null) throw new NullPointerException("newInfo");
             newInfo.hash = this.hash;
             long oldHandle = handle;
             long newHandle = api.createLight(newInfo);
+            if (newHandle <= 0) {
+                throw new IllegalStateException("createLight returned no handle for light update");
+            }
             if (oldHandle != 0 && oldHandle != newHandle) {
                 try {
                     api.destroyLight(oldHandle);
@@ -78,6 +85,7 @@ public class RemixLight extends RemixAssetBase {
                 }
             }
             replaceNativeHandle(newHandle);
+            lightInfo = newInfo;
         } finally {
             rwLock.writeLock().unlock();
         }

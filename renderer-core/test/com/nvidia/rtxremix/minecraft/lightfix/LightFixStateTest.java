@@ -34,6 +34,10 @@ class LightFixStateTest {
         assertEquals(0.53f, LightFixState.skyDiameter(0.53f), 0.0f);
         long hash = 0x123456789ABC0000L;
         assertEquals(hash, LightFixState.texHash(hash, 4096, 4096, TexturePurpose.COLOR));
+        // Even a hash that happens to carry the mip mark is untouched while off.
+        long marked = hash | LightFixState.MIP_MARK;
+        assertEquals(marked, LightFixState.texHash(marked, 4096, 4096, TexturePurpose.COLOR));
+        assertEquals(marked, LightFixState.texHash(marked, 256, 256, TexturePurpose.COLOR));
     }
 
     @Test
@@ -70,7 +74,12 @@ class LightFixStateTest {
         long hash = 0x123456789ABCDEF0L;
         long marked = LightFixState.texHash(hash, 4096, 4096, TexturePurpose.COLOR);
         assertEquals(LightFixState.MIP_MARK, marked & 0xFFFFL);
-        assertEquals(hash & ~0xFFFFL, marked & ~0xFFFFL);
+        // The displaced low 16 bits are xor-folded into bits 16..31, not dropped.
+        long folded = hash ^ ((hash & 0xFFFFL) << 16);
+        assertEquals(folded & ~0xFFFFL, marked & ~0xFFFFL);
+        long lowOnlyDifference = hash ^ 0x00FFL;
+        assertNotEquals(marked,
+                LightFixState.texHash(lowOnlyDifference, 4096, 4096, TexturePurpose.COLOR));
     }
 
     @Test
@@ -85,10 +94,14 @@ class LightFixStateTest {
 
     @Test
     void anUnmarkedHashNeverCarriesTheMarkByChance() {
+        LightFixState.enabled = true;
         long collides = 0x123456789ABC0000L | LightFixState.MIP_MARK;
         long fixed = LightFixState.texHash(collides, 256, 256, TexturePurpose.COLOR);
         assertNotEquals(LightFixState.MIP_MARK, fixed & 0xFFFFL);
         assertEquals(collides >>> 1, fixed >>> 1);
+        // With the blend fix off the same hash passes through unchanged.
+        LightFixState.textureBlendFix = false;
+        assertEquals(collides, LightFixState.texHash(collides, 256, 256, TexturePurpose.COLOR));
     }
 
     @Test

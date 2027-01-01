@@ -7,6 +7,8 @@ package com.nvidia.rtxremix.minecraft.asset;
 import com.nvidia.rtxremix.MaterialInfo;
 import com.nvidia.rtxremix.RemixAPI;
 
+import java.util.List;
+
 /**
  * Singleton store for {@link RemixMaterial} handles. Materials are long lived,
  * built once per atlas, sprite or texture set as the texture managers come up,
@@ -14,11 +16,15 @@ import com.nvidia.rtxremix.RemixAPI;
  */
 public class RemixMaterialStore extends RemixAssetStore<RemixMaterial> {
 
-    private static RemixMaterialStore INSTANCE;
+    private static volatile RemixMaterialStore INSTANCE;
 
     private RemixMaterialStore(RemixAPI api) { super(api); }
 
-    public static void init(RemixAPI api) { INSTANCE = new RemixMaterialStore(api); }
+    /** Replaces the singleton, destroying the previous store's assets first. */
+    public static synchronized void init(RemixAPI api) {
+        shutdown();
+        INSTANCE = new RemixMaterialStore(api);
+    }
 
     public static RemixMaterialStore get() { return INSTANCE; }
 
@@ -26,10 +32,15 @@ public class RemixMaterialStore extends RemixAssetStore<RemixMaterial> {
         material.update(api, newInfo);
     }
 
-    public static void shutdown() {
-        if (INSTANCE == null) return;
-        INSTANCE.destroyAll();
+    /** Updates a material and the texture list tracked for its lifetime. */
+    public void update(RemixMaterial material, MaterialInfo newInfo, List<RemixTexture> newTextures) {
+        material.update(api, newInfo, newTextures);
+    }
+
+    public static synchronized void shutdown() {
+        RemixAssetStore<?> previous = INSTANCE;
         INSTANCE = null;
+        if (previous != null) previous.destroyAll();
     }
 
     @Override

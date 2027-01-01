@@ -11,10 +11,26 @@ package com.nvidia.rtxremix.minecraft.asset;
 public final class LeakRecord {
     private final long hash;
     private final long handle;
+    private final int attempts;
 
     public LeakRecord(long hash, long handle) {
+        this(hash, handle, 0);
+    }
+
+    private LeakRecord(long hash, long handle, int attempts) {
         this.hash = hash;
         this.handle = handle;
+        this.attempts = attempts;
+    }
+
+    /** How many times destroying this handle has already failed. */
+    public int attempts() {
+        return attempts;
+    }
+
+    /** A copy recording one more failed destroy attempt, for bounded retry. */
+    public LeakRecord withAttempt() {
+        return new LeakRecord(hash, handle, attempts + 1);
     }
 
     public long hash() {

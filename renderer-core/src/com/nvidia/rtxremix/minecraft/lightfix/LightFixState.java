@@ -45,18 +45,24 @@ public final class LightFixState {
     private LightFixState() {}
 
     /**
-     * The hash handed to the runtime when a texture is created. Large atlas-sized textures (2048 px or more, not
-     * height maps) get {@link #MIP_MARK} in the low 16 bits while the fix is on; every other hash is kept, except
-     * that a random hash that happens to carry the mark is changed by one bit, so only marked textures are ever
-     * capped. The hash stays unique (48 random bits) and the mod refers to the texture by the handle the runtime
-     * returns, not by this value.
+     * The hash handed to the runtime when a texture is created. With the fix off (master switch or
+     * {@link #textureBlendFix}) the hash is returned unchanged: an unpatched runtime does not recognise
+     * {@link #MIP_MARK}, so there is nothing to defend against and the inert promise holds exactly.
+     * While the fix is on, large atlas-sized textures (2048 px or more, not height maps) get the mark in
+     * the low 16 bits; the displaced low bits are xor-folded into bits 16..31 first, so two atlases that
+     * differ only in their low 16 bits still get different hashes. Every other hash is kept, except that
+     * a random hash that happens to carry the mark is changed by one bit, so only marked textures are
+     * ever capped. The mod refers to the texture by the handle the runtime returns, not by this value.
      */
     public static long texHash(long hash, int width, int height, int purpose) {
-        boolean mark = enabled && textureBlendFix
-                && Math.max(width, height) >= 2048
+        if (!enabled || !textureBlendFix) {
+            return hash;
+        }
+        boolean mark = Math.max(width, height) >= 2048
                 && purpose != TexturePurpose.HEIGHTMAP;
         if (mark) {
-            return (hash & ~0xFFFFL) | MIP_MARK;
+            long folded = hash ^ ((hash & 0xFFFFL) << 16);
+            return (folded & ~0xFFFFL) | MIP_MARK;
         }
         return (hash & 0xFFFFL) == MIP_MARK ? hash ^ 1L : hash;
     }

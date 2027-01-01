@@ -74,7 +74,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     private static final int WATER_NORMAL_WIDTH = WATER_NORMAL_COLUMNS * WATER_NORMAL_FRAME_SIZE;
     private static final int WATER_NORMAL_HEIGHT = WATER_NORMAL_ROWS * WATER_NORMAL_FRAME_SIZE;
 
-    private static BlockTextureManager INSTANCE;
+    private static volatile BlockTextureManager INSTANCE;
 
     public static BlockTextureManager get() { return INSTANCE; }
 
@@ -89,7 +89,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     private RemixTexture atlasMetallicTex;
     private RemixTexture atlasSssTex;
     private RemixTexture atlasSssAlbedoTex;
-    private int atlasW, atlasH;
+    private volatile int atlasW, atlasH;
     private final List<SpriteEntry> sprites = new ArrayList<>();
     private final Map<Object, SpriteEntry> spriteById = new HashMap<>();
     private final Map<Long, RemixMaterial> materials = new HashMap<>();
@@ -100,7 +100,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     private RemixMaterial waterSurfaceMaterial;
     private RemixMaterial waterCameraMediumMaterial;
     private RemixTexture waterNormalTexture;
-    private boolean initialized, initFailed;
+    private volatile boolean initialized, initFailed;
     private float cutoutSssTransmissionDistance = DEFAULT_CUTOUT_SSS_TRANSMISSION_DISTANCE;
     private float cutoutSssAnisotropy = DEFAULT_CUTOUT_SSS_ANISOTROPY;
     private float cutoutSssAlbedoR = DEFAULT_CUTOUT_SSS_ALBEDO;
@@ -115,13 +115,41 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
      * success, {@link #cleanup()}). Consumers that cache atlas materials or meshes
      * built against them must drop those caches when it changes.
      */
-    private int revision;
+    private volatile int revision;
 
     /** Sprite rectangle lookup grid (atlas pixels); see {@link #spriteAtUv(float, float)}. */
     private static final int SPRITE_GRID_CELL = 8;
-    private int[][] spriteGridCells;
-    private int spriteGridW;
-    private int spriteGridH;
+
+    /**
+     * Immutable sprite lookup grid, published through a volatile reference so
+     * concurrent {@link #spriteAtUv} callers never see cells without their
+     * dimensions or a sprite list that cleanup is mutating. The sprite
+     * snapshot keeps an in-flight lookup valid across a concurrent cleanup;
+     * the generation check then discards its result.
+     */
+    private static final class SpriteGrid {
+        final int atlasW;
+        final int atlasH;
+        final int gridW;
+        final int gridH;
+        final int[][] cells;
+        final SpriteEntry[] sprites;
+
+        SpriteGrid(int atlasW, int atlasH, int gridW, int gridH,
+                   int[][] cells, SpriteEntry[] sprites) {
+            this.atlasW = atlasW;
+            this.atlasH = atlasH;
+            this.gridW = gridW;
+            this.gridH = gridH;
+            this.cells = cells;
+            this.sprites = sprites;
+        }
+    }
+
+    private volatile SpriteGrid spriteGrid;
+    /** Bumped whenever the grid is invalidated; guarded by spriteGridLock. */
+    private volatile int spriteGridGeneration;
+    private final Object spriteGridLock = new Object();
 
     /** Per-sprite data: UV bounds (from Minecraft), texture handles, PBR flags. */
     public static final class SpriteEntry implements TerrainTexturePolicy.SpriteFacts {
@@ -244,10 +272,18 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
             initialized = true;
             terrainEmissionMaterialsInitialized = true;
-            spriteGridCells = null;
+            invalidateSpriteGrid();
             revision++;
         } catch (Exception e) {
             LOGGER.error("Init failed", e);
+            // Roll back whatever was already built so no getter can hand out
+            // partial state; cleanup(false) keeps the persistent water
+            // normal texture for a later reload, as reload() does.
+            try {
+                cleanup(false);
+            } catch (RuntimeException cleanupFailure) {
+                e.addSuppressed(cleanupFailure);
+            }
             initFailed = true;
         }
     }
@@ -255,13 +291,21 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     private void captureAtlas(AtlasData atlas) {
         atlasW = atlas.width;
         atlasH = atlas.height;
-        if (atlasW == 0 || atlasH == 0) {
-            LOGGER.warn("Atlas dimensions are zero");
-            return;
+        long pixelBytes = (long) atlasW * atlasH * 4L;
+        if (atlasW <= 0 || atlasH <= 0 || pixelBytes > Integer.MAX_VALUE
+                || atlas.albedoRgba == null
+                || atlas.albedoRgba.length < pixelBytes) {
+            // Fail the whole initialize (which rolls back) instead of
+            // building sprites/materials against a missing atlas.
+            throw new IllegalStateException("Atlas dimensions " + atlasW + "x"
+                    + atlasH + " do not fit its pixel buffer");
         }
         albedoRGBA = atlas.albedoRgba;
         atlasAlbedo = upload(api, "block_atlas", albedoRGBA, atlasW, atlasH,
                 TextureFormat.RGBA8_UNORM, TexturePurpose.COLOR);
+        if (atlasAlbedo == null) {
+            throw new IllegalStateException("Failed to upload block atlas");
+        }
         LOGGER.info("Atlas {}x{} (stitched from {} sprites)",
                 atlasW, atlasH, atlas.sprites.size());
     }
@@ -288,11 +332,15 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
                         alb, se.pixW, nI, 0, 0, se.pixW, se.pixH);
                 se.albedo = upload(api, "s" + se.index + "_a", alb, se.pixW, se.pixH,
                         TextureFormat.RGBA8_UNORM, TexturePurpose.COLOR);
+                if (se.albedo == null) {
+                    throw new IllegalStateException(
+                            "Failed to upload sprite " + se.name);
+                }
                 if (nI != null || sI != null || sssI != null) {
                     buildPBR(api, se, nI, sI, sssI, alb);
                     pbr++;
                 }
-                if (se.emissive != null) emissiveCount++;
+                if (liveTex(se.emissive)) emissiveCount++;
                 if (se.lightColor != null) {
                     spriteLightColors.put(se.name, se.lightColor);
                 } else if (luminance > 0) {
@@ -303,8 +351,10 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
                 if (sI != null) sI.close();
                 if (sssI != null) sssI.close();
             }
-            sprites.add(se);
-            spriteById.put(se.id, se);
+            synchronized (spriteGridLock) {
+                sprites.add(se);
+                spriteById.put(se.id, se);
+            }
         }
         LOGGER.info("{} sprites indexed ({} by id), {} with LabPBR, {} emissive",
                 sprites.size(), spriteById.size(), pbr, emissiveCount);
@@ -385,7 +435,12 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     // ====================================================================
 
     private void buildAtlasMaterials() {
-        int pixels = atlasW * atlasH;
+        long pixelCount = (long) atlasW * atlasH;
+        if (pixelCount > Integer.MAX_VALUE / 4) {
+            throw new IllegalStateException(
+                    "Atlas " + atlasW + "x" + atlasH + " is too large");
+        }
+        int pixels = (int) pixelCount;
 
         byte[] normalAtlas    = new byte[pixels * 4];
         byte[] heightAtlas    = new byte[pixels];
@@ -461,8 +516,12 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
             }
         }
 
-        atlasAlbedo = upload(api, "atlas_albedo", albedoRGBA, atlasW, atlasH,
-                TextureFormat.RGBA8_UNORM, TexturePurpose.COLOR);
+        RemixTexture rebuiltAlbedo = upload(api, "atlas_albedo", albedoRGBA,
+                atlasW, atlasH, TextureFormat.RGBA8_UNORM, TexturePurpose.COLOR);
+        if (rebuiltAlbedo == null) {
+            throw new IllegalStateException("Failed to upload atlas albedo");
+        }
+        atlasAlbedo = rebuiltAlbedo;
 
         RemixTexture normalTex    = hasAnyNormal ? upload(api, "atlas_normal", normalAtlas, atlasW, atlasH,
                 TextureFormat.RGBA8_UNORM, TexturePurpose.NORMAL_DX) : null;
@@ -534,20 +593,26 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
                                                RemixTexture sssTex,
                                                RemixTexture sssAlbedoTex,
                                                float emissionIntensity) {
+        if (atlasAlbedo == null || atlasAlbedo.isDeleted()) {
+            return null;
+        }
         MaterialInfoOpaqueEXT.Builder ob = MaterialInfoOpaqueEXT.builder()
                 .albedoConstant(1f, 1f, 1f).roughnessConstant(1f).metallicConstant(1f)
                 .useDrawCallAlphaState(true);
         if (lt != L_SOLID) ob.alphaTestType(4).alphaReferenceValue(128);
-        if (roughnessTex != null) ob.roughnessTexture(roughnessTex.getHandle());
-        if (metallicTex != null)  ob.metallicTexture(metallicTex.getHandle());
-        if (heightTex != null)    ob.heightTexture(heightTex.getHandle()).displaceIn(POM_DISPLACE_IN);
-        if (sssTex != null)       ob.subsurfaceExt(buildAtlasSSS(
-                lt == L_SOLID, sssTex, sssAlbedoTex));
+        if (liveTex(roughnessTex)) ob.roughnessTexture(roughnessTex.getHandle());
+        if (liveTex(metallicTex))  ob.metallicTexture(metallicTex.getHandle());
+        if (liveTex(heightTex))    ob.heightTexture(heightTex.getHandle()).displaceIn(POM_DISPLACE_IN);
+        if (sssTex != null) {
+            MaterialInfoOpaqueSubsurfaceEXT sss = buildAtlasSSS(
+                    lt == L_SOLID, sssTex, sssAlbedoTex);
+            if (sss != null) ob.subsurfaceExt(sss);
+        }
 
         MaterialInfo.Builder mb = MaterialInfo.builder()
                 .albedoTexture(atlasAlbedo.getHandle()).filterMode(0);
-        if (normalTex != null)   mb.normalTexture(normalTex.getHandle());
-        if (emissiveTex != null) {
+        if (liveTex(normalTex))   mb.normalTexture(normalTex.getHandle());
+        if (liveTex(emissiveTex)) {
             mb.emissiveTexture(emissiveTex.getHandle())
                     .emissiveIntensity(emissionIntensity);
         }
@@ -565,8 +630,11 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     /** Updates a material created by {@link #createEmissionScaledAtlasMaterial(float)}. */
     public void updateEmissionScaledAtlasMaterial(
             RemixMaterial material, float emissionMultiplier) {
-        RemixMaterialStore.get().update(
-                material, emissionScaledAtlasMaterialInfo(emissionMultiplier));
+        MaterialInfo info = emissionScaledAtlasMaterialInfo(emissionMultiplier);
+        if (material == null || info == null) {
+            return;
+        }
+        RemixMaterialStore.get().update(material, info);
     }
 
     /** Releases a material created by {@link #createEmissionScaledAtlasMaterial(float)}. */
@@ -595,10 +663,13 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
     private MaterialInfoOpaqueSubsurfaceEXT buildAtlasSSS(boolean solid, RemixTexture sssTex,
                                                           RemixTexture sssAlbedoTex) {
+        if (atlasAlbedo == null || atlasAlbedo.isDeleted()) {
+            return null;
+        }
         MaterialInfoOpaqueSubsurfaceEXT.Builder sb = MaterialInfoOpaqueSubsurfaceEXT.builder()
                 .transmittanceTexture(atlasAlbedo.getHandle());
         if (solid) {
-            RemixTexture radiusTexture = (sssAlbedoTex != null) ? sssAlbedoTex : atlasAlbedo;
+            RemixTexture radiusTexture = liveTex(sssAlbedoTex) ? sssAlbedoTex : atlasAlbedo;
             sb.diffusionProfile(true).radiusTexture(radiusTexture.getHandle())
               .radiusScale(LabPBRConverter.DIFFUSION_SSS_RADIUS_SCALE)
               .maxSampleRadius(LabPBRConverter.DIFFUSION_SSS_MAX_SAMPLE_RADIUS);
@@ -607,7 +678,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
               .singleScatteringAlbedo(cutoutSssAlbedoR, cutoutSssAlbedoG, cutoutSssAlbedoB)
               .measurementDistance(cutoutSssTransmissionDistance)
               .volumetricAnisotropy(cutoutSssAnisotropy);
-            if (cutoutSssAlbedoTextureEnabled && sssAlbedoTex != null) {
+            if (cutoutSssAlbedoTextureEnabled && liveTex(sssAlbedoTex)) {
                 sb.singleScatteringAlbedoTexture(sssAlbedoTex.getHandle());
             }
         }
@@ -622,10 +693,13 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
     private MaterialInfo buildAtlasTransMaterialInfo(
             RemixTexture emissiveTex, RemixTexture normalTex, float emissionIntensity) {
+        if (atlasAlbedo == null || atlasAlbedo.isDeleted()) {
+            return null;
+        }
         MaterialInfo.Builder mb = MaterialInfo.builder()
                 .albedoTexture(atlasAlbedo.getHandle()).filterMode(0);
-        if (normalTex != null)   mb.normalTexture(normalTex.getHandle());
-        if (emissiveTex != null) {
+        if (liveTex(normalTex))   mb.normalTexture(normalTex.getHandle());
+        if (liveTex(emissiveTex)) {
             mb.emissiveTexture(emissiveTex.getHandle())
                     .emissiveIntensity(emissionIntensity);
         }
@@ -643,10 +717,13 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
      * alpha, which draws the frame and streaks opaque and leaves the rest to refract.
      */
     private RemixMaterial createAtlasGlassMaterial(RemixTexture emissiveTex, RemixTexture normalTex) {
+        if (atlasAlbedo == null || atlasAlbedo.isDeleted()) {
+            return null;
+        }
         MaterialInfo.Builder mb = MaterialInfo.builder()
                 .albedoTexture(atlasAlbedo.getHandle()).filterMode(0);
-        if (normalTex != null) mb.normalTexture(normalTex.getHandle());
-        if (emissiveTex != null) {
+        if (liveTex(normalTex)) mb.normalTexture(normalTex.getHandle());
+        if (liveTex(emissiveTex)) {
             mb.emissiveTexture(emissiveTex.getHandle())
                     .emissiveIntensity(terrainEmissionIntensity());
         }
@@ -681,41 +758,90 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
         if (material == null) {
             return;
         }
-        managedMaterials.remove(material);
         if (!material.isDeleted()) {
             material.destroy();
         }
+        // Removed only after a successful destroy, so a failed cleanup
+        // leaves the asset tracked for a retry.
+        managedMaterials.remove(material);
     }
 
     private void destroyManagedTexture(RemixTexture texture) {
         if (texture == null) {
             return;
         }
-        managedTextures.remove(texture);
         if (!texture.isDeleted()) {
             texture.destroy();
         }
+        managedTextures.remove(texture);
     }
 
     private void destroyWaterResources(boolean destroyPersistentNormal) {
-        destroyWaterMaterials();
-
-        destroyManagedTexture(waterWhiteTexture);
-        waterWhiteTexture = null;
-
+        RuntimeException failure = null;
+        failure = runStep(failure, this::destroyWaterMaterials);
+        try {
+            destroyManagedTexture(waterWhiteTexture);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            waterWhiteTexture = null;
+        }
         if (destroyPersistentNormal) {
-            if (waterNormalTexture != null && !waterNormalTexture.isDeleted()) {
-                waterNormalTexture.destroy();
+            try {
+                if (waterNormalTexture != null && !waterNormalTexture.isDeleted()) {
+                    waterNormalTexture.destroy();
+                }
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            } finally {
+                waterNormalTexture = null;
             }
-            waterNormalTexture = null;
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 
     private void destroyWaterMaterials() {
-        destroyManagedMaterial(waterSurfaceMaterial);
-        waterSurfaceMaterial = null;
-        destroyManagedMaterial(waterCameraMediumMaterial);
-        waterCameraMediumMaterial = null;
+        RuntimeException failure = null;
+        try {
+            destroyManagedMaterial(waterSurfaceMaterial);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            waterSurfaceMaterial = null;
+        }
+        try {
+            destroyManagedMaterial(waterCameraMediumMaterial);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            waterCameraMediumMaterial = null;
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static RuntimeException runStep(RuntimeException failure, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException exception) {
+            return accumulate(failure, exception);
+        }
+        return failure;
+    }
+
+    private static RuntimeException accumulate(
+            RuntimeException failure, RuntimeException exception) {
+        if (exception == null) {
+            return failure;
+        }
+        if (failure == null) {
+            return exception;
+        }
+        failure.addSuppressed(exception);
+        return failure;
     }
 
     private void buildWaterMaterials() {
@@ -784,13 +910,36 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
                     e.getMessage());
         } finally {
             if (!success) {
-                destroyWaterMaterials();
+                try {
+                    destroyWaterMaterials();
+                } catch (RuntimeException cleanupFailure) {
+                    LOGGER.warn("Failed to clean up water materials",
+                            cleanupFailure);
+                }
             }
         }
     }
 
-    public RemixMaterial getWaterSurfaceMaterial() { return waterSurfaceMaterial; }
-    public RemixMaterial getWaterCameraMediumMaterial() { return waterCameraMediumMaterial; }
+    public RemixMaterial getWaterSurfaceMaterial() {
+        return liveMaterial(waterSurfaceMaterial);
+    }
+    public RemixMaterial getWaterCameraMediumMaterial() {
+        return liveMaterial(waterCameraMediumMaterial);
+    }
+
+    private RemixMaterial liveMaterial(RemixMaterial material) {
+        return initFailed || material == null || material.isDeleted()
+                ? null : material;
+    }
+
+    private RemixTexture liveTexture(RemixTexture texture) {
+        return initFailed || texture == null || texture.isDeleted()
+                ? null : texture;
+    }
+
+    private static boolean liveTex(RemixTexture texture) {
+        return texture != null && !texture.isDeleted();
+    }
     public static float getWaterTileSize() { return WATER_TILE_SIZE; }
     public float getWaterIor() { return waterIor; }
     public float getWaterTransmittanceR() { return waterTransmittanceR; }
@@ -805,7 +954,8 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     public boolean isCutoutSssAlbedoTextureEnabled() { return cutoutSssAlbedoTextureEnabled; }
     public float getTerrainEmissionMultiplier() { return terrainEmissionMultiplier; }
     public boolean hasCutoutSssAtlasMaterial() {
-        return atlasMaterialsSSS[L_CUTOUT] != null || atlasMaterialsSSS[L_CUTOUT_MIPPED] != null;
+        return getAtlasMaterialSSS(L_CUTOUT) != null
+                || getAtlasMaterialSSS(L_CUTOUT_MIPPED) != null;
     }
 
     public void setTerrainEmissionMultiplier(float multiplier) {
@@ -888,7 +1038,8 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
             LOGGER.warn("Cannot rebuild cutout SSS materials: Remix API unavailable");
             return false;
         }
-        if (!initialized || atlasAlbedo == null || atlasSssTex == null) {
+        if (!initialized || atlasAlbedo == null || atlasAlbedo.isDeleted()
+                || atlasSssTex == null || atlasSssTex.isDeleted()) {
             return false;
         }
 
@@ -904,21 +1055,32 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     }
 
     private void rebuildAtlasSssMaterial(int layerType) {
-        destroyManagedMaterial(atlasMaterialsSSS[layerType]);
-        atlasMaterialsSSS[layerType] = createAtlasOpaqueMaterial(layerType, atlasNormalTex,
-                atlasHeightTex, atlasRoughnessTex, atlasMetallicTex, atlasEmissive, atlasSssTex,
-                atlasSssAlbedoTex);
+        try {
+            destroyManagedMaterial(atlasMaterialsSSS[layerType]);
+        } finally {
+            atlasMaterialsSSS[layerType] = createAtlasOpaqueMaterial(layerType, atlasNormalTex,
+                    atlasHeightTex, atlasRoughnessTex, atlasMetallicTex, atlasEmissive, atlasSssTex,
+                    atlasSssAlbedoTex);
+        }
     }
 
     private void forgetCachedCutoutSpriteMaterials() {
+        RuntimeException failure = null;
         Iterator<Map.Entry<Long, RemixMaterial>> it = materials.entrySet().iterator();
         while (it.hasNext()) {
             Map.Entry<Long, RemixMaterial> entry = it.next();
             int layerType = (int) (entry.getKey() % LAYER_COUNT);
             if (layerType == L_CUTOUT || layerType == L_CUTOUT_MIPPED) {
-                destroyManagedMaterial(entry.getValue());
+                try {
+                    destroyManagedMaterial(entry.getValue());
+                } catch (RuntimeException exception) {
+                    failure = accumulate(failure, exception);
+                }
                 it.remove();
             }
+        }
+        if (failure != null) {
+            throw failure;
         }
     }
 
@@ -933,7 +1095,10 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
     /** Returns the atlas-based material (no SSS) for the given layer type. */
     public RemixMaterial getAtlasMaterial(int layerType) {
-        return atlasMaterials[layerType];
+        if (layerType < 0 || layerType >= LAYER_COUNT) {
+            return null;
+        }
+        return liveMaterial(atlasMaterials[layerType]);
     }
 
     @Override
@@ -953,7 +1118,10 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
     /** Returns the atlas-based SSS material for the given layer type, or null if none. */
     public RemixMaterial getAtlasMaterialSSS(int layerType) {
-        return atlasMaterialsSSS[layerType];
+        if (layerType < 0 || layerType >= LAYER_COUNT) {
+            return null;
+        }
+        return liveMaterial(atlasMaterialsSSS[layerType]);
     }
 
     private void buildPBR(RemixAPI api, SpriteEntry se,
@@ -1003,7 +1171,12 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     }
 
     private byte[] extractRGBA(int sx, int sy, int sw, int sh) {
-        byte[] out = new byte[sw * sh * 4];
+        long byteCount = (long) sw * sh * 4L;
+        if (sw < 0 || sh < 0 || byteCount > Integer.MAX_VALUE) {
+            throw new IllegalStateException(
+                    "Sprite " + sw + "x" + sh + " is too large");
+        }
+        byte[] out = new byte[(int) byteCount];
         for (int y = 0; y < sh; y++)
             System.arraycopy(albedoRGBA, ((sy + y) * atlasW + sx) * 4, out, y * sw * 4, sw * 4);
         return out;
@@ -1039,13 +1212,26 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
     /** Returns the material for a sprite + layer, creating lazily. */
     public RemixMaterial getMaterial(SpriteEntry se, int layerType) {
-        if (se == null) return null;
+        if (se == null || layerType < 0 || layerType >= LAYER_COUNT) {
+            return null;
+        }
         long key = (long) se.index * LAYER_COUNT + layerType;
-        return materials.computeIfAbsent(key, k -> createMaterial(se, layerType));
+        RemixMaterial cached = materials.get(key);
+        if (cached != null && cached.isDeleted()) {
+            materials.remove(key);
+            cached = null;
+        }
+        if (cached == null) {
+            cached = createMaterial(se, layerType);
+            if (cached != null) {
+                materials.put(key, cached);
+            }
+        }
+        return liveMaterial(cached);
     }
 
     private RemixMaterial createMaterial(SpriteEntry se, int lt) {
-        if (api == null) return null;
+        if (api == null || se.albedo == null || se.albedo.isDeleted()) return null;
 
         if (lt == L_TRANS) return createTransMaterial(api, se);
         if (lt == L_GLASS) return createGlassMaterial(se);
@@ -1059,37 +1245,39 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
 
         if (se.hasPBR) {
             ob.roughnessConstant(1f).metallicConstant(1f);
-            if (se.roughness != null) ob.roughnessTexture(se.roughness.getHandle());
-            if (se.metallic != null)  ob.metallicTexture(se.metallic.getHandle());
-            if (se.height != null)    ob.heightTexture(se.height.getHandle()).displaceIn(POM_DISPLACE_IN);
-            if (se.normal != null)    mb.normalTexture(se.normal.getHandle());
+            if (liveTex(se.roughness)) ob.roughnessTexture(se.roughness.getHandle());
+            if (liveTex(se.metallic))  ob.metallicTexture(se.metallic.getHandle());
+            if (liveTex(se.height))    ob.heightTexture(se.height.getHandle()).displaceIn(POM_DISPLACE_IN);
+            if (liveTex(se.normal))    mb.normalTexture(se.normal.getHandle());
         } else {
             ob.roughnessConstant(0.7f).metallicConstant(0f);
         }
         if (se.hasSSS) ob.subsurfaceExt(buildSSS(se, lt == L_SOLID));
-        if (se.emissive != null)
+        if (liveTex(se.emissive))
             mb.emissiveTexture(se.emissive.getHandle()).emissiveIntensity(100.0f);
 
         return createMaterialViaStore(mb.opaqueExt(ob.build()).build());
     }
 
     private RemixMaterial createTransMaterial(RemixAPI api, SpriteEntry se) {
+        if (se.albedo == null || se.albedo.isDeleted()) return null;
         MaterialInfo.Builder mb = MaterialInfo.builder()
                 .albedoTexture(se.albedo.getHandle()).filterMode(0);
-        if (se.normal != null)   mb.normalTexture(se.normal.getHandle());
-        if (se.emissive != null) mb.emissiveTexture(se.emissive.getHandle()).emissiveIntensity(100.0f);
+        if (liveTex(se.normal))   mb.normalTexture(se.normal.getHandle());
+        if (liveTex(se.emissive)) mb.emissiveTexture(se.emissive.getHandle()).emissiveIntensity(100.0f);
         return createMaterialViaStore(mb.translucentExt(MaterialInfoTranslucentEXT.builder()
                 .refractiveIndex(COMMON_GLASS_IOR).transmittanceColor(0.97f, 0.97f, 0.97f)
-                .transmittanceTexture(se.albedo.getHandle()).transmittanceMeasurementDistance(0.012f)
+                .transmittanceTexture(se.albedo.getHandle()).transmittanceMeasurementDistance(LightFixState.glassMeasure(0.012f))
                 .useDiffuseLayer(false).build()).build());
     }
 
     /** Per-sprite form of {@link #createAtlasGlassMaterial}: clear transmission with the sprite as a diffuse layer. */
     private RemixMaterial createGlassMaterial(SpriteEntry se) {
+        if (se.albedo == null || se.albedo.isDeleted()) return null;
         MaterialInfo.Builder mb = MaterialInfo.builder()
                 .albedoTexture(se.albedo.getHandle()).filterMode(0);
-        if (se.normal != null) mb.normalTexture(se.normal.getHandle());
-        if (se.emissive != null) mb.emissiveTexture(se.emissive.getHandle()).emissiveIntensity(100.0f);
+        if (liveTex(se.normal)) mb.normalTexture(se.normal.getHandle());
+        if (liveTex(se.emissive)) mb.emissiveTexture(se.emissive.getHandle()).emissiveIntensity(100.0f);
         return createMaterialViaStore(mb.translucentExt(MaterialInfoTranslucentEXT.builder()
                 .refractiveIndex(COMMON_GLASS_IOR).transmittanceColor(0.97f, 0.97f, 0.97f)
                 .transmittanceMeasurementDistance(LightFixState.glassMeasure(LightFixState.SHIPPED_GLASS_MEASURE))
@@ -1100,7 +1288,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
         MaterialInfoOpaqueSubsurfaceEXT.Builder sb = MaterialInfoOpaqueSubsurfaceEXT.builder()
                 .transmittanceTexture(se.albedo.getHandle());
         if (solid) {
-            RemixTexture radiusTexture = (se.sssAlbedo != null) ? se.sssAlbedo : se.albedo;
+            RemixTexture radiusTexture = liveTex(se.sssAlbedo) ? se.sssAlbedo : se.albedo;
             sb.diffusionProfile(true).radiusTexture(radiusTexture.getHandle())
               .radiusScale(LabPBRConverter.DIFFUSION_SSS_RADIUS_SCALE)
               .maxSampleRadius(LabPBRConverter.DIFFUSION_SSS_MAX_SAMPLE_RADIUS);
@@ -1109,10 +1297,10 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
               .singleScatteringAlbedo(cutoutSssAlbedoR, cutoutSssAlbedoG, cutoutSssAlbedoB)
               .measurementDistance(cutoutSssTransmissionDistance)
               .volumetricAnisotropy(cutoutSssAnisotropy);
-            if (se.sss != null) {
+            if (liveTex(se.sss)) {
                 sb.thicknessTexture(se.sss.getHandle());
             }
-            if (cutoutSssAlbedoTextureEnabled && se.sssAlbedo != null) {
+            if (cutoutSssAlbedoTextureEnabled && liveTex(se.sssAlbedo)) {
                 sb.singleScatteringAlbedoTexture(se.sssAlbedo.getHandle());
             }
         }
@@ -1175,15 +1363,18 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
      */
     static float[] computeLightColor(byte[] rgba, byte[] emissiveRGBA, int w, int h) {
         byte[] src = (emissiveRGBA != null) ? emissiveRGBA : rgba;
+        if (src == null || w <= 0 || h <= 0) return FALLBACK_WARM_WHITE.clone();
+        long pixelCount = Math.min((long) w * h, src.length / 4L);
         double rSum = 0, gSum = 0, bSum = 0, wSum = 0;
-        for (int i = 0; i < w * h; i++) {
-            float r = (src[i * 4] & 0xFF) / 255f;
-            float g = (src[i * 4 + 1] & 0xFF) / 255f;
-            float b = (src[i * 4 + 2] & 0xFF) / 255f;
+        for (long i = 0; i < pixelCount; i++) {
+            int offset = (int) (i * 4);
+            float r = (src[offset] & 0xFF) / 255f;
+            float g = (src[offset + 1] & 0xFF) / 255f;
+            float b = (src[offset + 2] & 0xFF) / 255f;
             float lum = (r + g + b)/3.0f;
             rSum += r * lum; gSum += g * lum; bSum += b * lum; wSum += lum;
         }
-        if (wSum < 0.001) return FALLBACK_WARM_WHITE;
+        if (wSum < 0.001) return FALLBACK_WARM_WHITE.clone();
         return new float[]{(float) (rSum / wSum), (float) (gSum / wSum), (float) (bSum / wSum)};
     }
 
@@ -1194,14 +1385,15 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
      * 3. Warm white fallback
      */
     public float[] getLightColorForBlock(String namespace, String path) {
-
+        // Always a clone: the tables and per-sprite colors are shared, and a
+        // caller mutating its result must not recolor every later lookup.
         float[] known = KNOWN_LIGHT_COLORS.get(path);
-        if (known != null) return known;
+        if (known != null) return known.clone();
 
-        if (path.contains("candle")) return WARM;
+        if (path.contains("candle")) return WARM.clone();
 
         float[] derived = spriteLightColors.get(namespace + ":block/" + path);
-        return derived != null ? derived : FALLBACK_WARM_WHITE;
+        return derived != null ? derived.clone() : FALLBACK_WARM_WHITE.clone();
     }
 
     // ====================================================================
@@ -1285,6 +1477,10 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     }
 
     private RemixTexture upload(RemixAPI api, String name, byte[] data, int w, int h, int fmt, int purpose) {
+        if (data == null || w <= 0 || h <= 0) {
+            LOGGER.error("Refusing to upload texture {} with invalid input", name);
+            return null;
+        }
         ByteBuffer buf = DirectBufferPool.acquire(data.length);
         buf.put(data).flip();
         try {
@@ -1299,6 +1495,9 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     }
 
     private RemixMaterial createMaterialViaStore(MaterialInfo matInfo) {
+        if (matInfo == null) {
+            return null;
+        }
         try {
             RemixMaterial mat = new RemixMaterial(matInfo, null, null);
             RemixMaterialStore.get().create(mat);
@@ -1315,12 +1514,12 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     // ====================================================================
 
     public boolean isInitialized() { return initialized && !sprites.isEmpty(); }
-    public RemixTexture getBlockAtlasTexture() { ensureInit(); return atlasAlbedo; }
-    public RemixTexture getEmissiveAtlasTexture() { ensureInit(); return atlasEmissive; }
-    public RemixTexture getRoughnessAtlasTexture() { ensureInit(); return atlasRoughnessTex; }
-    public RemixTexture getMetallicAtlasTexture() { ensureInit(); return atlasMetallicTex; }
-    public RemixTexture getSssAtlasTexture() { ensureInit(); return atlasSssTex; }
-    private void ensureInit() { if (!initialized) initialize(); }
+    public RemixTexture getBlockAtlasTexture() { ensureInit(); return liveTexture(atlasAlbedo); }
+    public RemixTexture getEmissiveAtlasTexture() { ensureInit(); return liveTexture(atlasEmissive); }
+    public RemixTexture getRoughnessAtlasTexture() { ensureInit(); return liveTexture(atlasRoughnessTex); }
+    public RemixTexture getMetallicAtlasTexture() { ensureInit(); return liveTexture(atlasMetallicTex); }
+    public RemixTexture getSssAtlasTexture() { ensureInit(); return liveTexture(atlasSssTex); }
+    private void ensureInit() { if (!initialized && !initFailed) initialize(); }
 
     public void flushAnimationPatches() {
         RemixTexture albedo = getBlockAtlasTexture();
@@ -1337,7 +1536,7 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     }
 
     private static long handle(RemixTexture texture) {
-        return texture == null ? 0L : texture.getHandle();
+        return liveTex(texture) ? texture.getHandle() : 0L;
     }
 
     public void reload() {
@@ -1351,15 +1550,39 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
     }
 
     private void cleanup(boolean destroyPersistentWaterNormal) {
-        for (RemixMaterial mat : managedMaterials)
-            if (!mat.isDeleted()) mat.destroy();
-        managedMaterials.clear();
-        for (RemixTexture tex : managedTextures)
-            if (!tex.isDeleted()) tex.destroy();
-        managedTextures.clear();
-        materials.clear(); sprites.clear(); spriteById.clear(); spriteLightColors.clear();
+        // Invalidate lookups first so concurrent spriteAtUv callers stop
+        // resolving sprites whose textures are about to be destroyed.
+        invalidateSpriteGrid();
+        RuntimeException failure = null;
+        for (RemixMaterial mat : new ArrayList<>(managedMaterials)) {
+            try {
+                if (!mat.isDeleted()) mat.destroy();
+                managedMaterials.remove(mat);
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            }
+        }
+        for (RemixTexture tex : new ArrayList<>(managedTextures)) {
+            try {
+                if (!tex.isDeleted()) tex.destroy();
+                managedTextures.remove(tex);
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            }
+        }
+        // Failed destroys stay in the managed lists above for a cleanup
+        // retry; every other piece of state is cleared unconditionally so
+        // no getter can return a destroyed or half-built atlas.
+        materials.clear();
+        synchronized (spriteGridLock) {
+            sprites.clear();
+            spriteById.clear();
+        }
+        spriteLightColors.clear();
         Arrays.fill(atlasMaterials, null);
         Arrays.fill(atlasMaterialsSSS, null);
+        atlasAlbedo = null;
+        atlasEmissive = null;
         atlasNormalTex = null;
         atlasHeightTex = null;
         atlasRoughnessTex = null;
@@ -1367,23 +1590,40 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
         atlasSssTex = null;
         atlasSssAlbedoTex = null;
         if (api != null) {
-            destroyWaterResources(destroyPersistentWaterNormal);
+            failure = runStep(failure,
+                    () -> destroyWaterResources(destroyPersistentWaterNormal));
         } else {
             waterSurfaceMaterial = null;
             waterCameraMediumMaterial = null;
             waterWhiteTexture = null;
             if (destroyPersistentWaterNormal) {
-                if (waterNormalTexture != null && !waterNormalTexture.isDeleted()) {
-                    waterNormalTexture.destroy();
+                try {
+                    if (waterNormalTexture != null && !waterNormalTexture.isDeleted()) {
+                        waterNormalTexture.destroy();
+                    }
+                } catch (RuntimeException exception) {
+                    failure = accumulate(failure, exception);
+                } finally {
+                    waterNormalTexture = null;
                 }
-                waterNormalTexture = null;
             }
         }
-        albedoRGBA = null; initialized = false;
-        spriteGridCells = null;
-        spriteGridW = 0;
-        spriteGridH = 0;
+        albedoRGBA = null;
+        initialized = false;
+        if (destroyPersistentWaterNormal && INSTANCE == this) {
+            INSTANCE = null;
+        }
         revision++;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private void invalidateSpriteGrid() {
+        synchronized (spriteGridLock) {
+            spriteGridGeneration++;
+            spriteGrid = null;
+        }
     }
 
     // ====================================================================
@@ -1402,41 +1642,43 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
      * Flywheel meshes) and need the per-vertex texcoord bounds Remix expects.
      */
     public SpriteEntry spriteAtUv(float u, float v) {
-        if (sprites.isEmpty() || atlasW <= 0 || atlasH <= 0) return null;
         if (!(u >= 0f && u <= 1f && v >= 0f && v <= 1f)) return null;
-        if (spriteGridCells == null) buildSpriteGrid();
-        if (spriteGridCells == null) return null;
-        int px = (int) (u * atlasW);
-        int py = (int) (v * atlasH);
-        SpriteEntry hit = spriteAtPixel(px, py);
-        if (hit != null) return hit;
-        // A UV on a sprite's right/bottom edge rounds into the next pixel.
-        if (px > 0) {
-            hit = spriteAtPixel(px - 1, py);
-            if (hit != null) return hit;
+        int generation = spriteGridGeneration;
+        SpriteGrid grid = spriteGrid;
+        if (grid == null) {
+            grid = buildSpriteGrid(generation);
+            if (grid == null) return null;
         }
-        if (py > 0) {
-            hit = spriteAtPixel(px, py - 1);
-            if (hit != null) return hit;
+        int px = (int) (u * grid.atlasW);
+        int py = (int) (v * grid.atlasH);
+        SpriteEntry hit = spriteAtPixel(grid, px, py);
+        if (hit == null && px > 0) {
+            // A UV on a sprite's right/bottom edge rounds into the next pixel.
+            hit = spriteAtPixel(grid, px - 1, py);
         }
-        if (px > 0 && py > 0) {
-            return spriteAtPixel(px - 1, py - 1);
+        if (hit == null && py > 0) {
+            hit = spriteAtPixel(grid, px, py - 1);
         }
-        return null;
+        if (hit == null && px > 0 && py > 0) {
+            hit = spriteAtPixel(grid, px - 1, py - 1);
+        }
+        // A cleanup/rebuild raced this lookup: its sprite's textures may
+        // already be destroyed, so report a miss instead.
+        return spriteGridGeneration == generation ? hit : null;
     }
 
-    private SpriteEntry spriteAtPixel(int px, int py) {
+    private static SpriteEntry spriteAtPixel(SpriteGrid grid, int px, int py) {
         if (px < 0) px = 0;
         if (py < 0) py = 0;
-        if (px >= atlasW) px = atlasW - 1;
-        if (py >= atlasH) py = atlasH - 1;
+        if (px >= grid.atlasW) px = grid.atlasW - 1;
+        if (py >= grid.atlasH) py = grid.atlasH - 1;
         int cx = px / SPRITE_GRID_CELL;
         int cy = py / SPRITE_GRID_CELL;
-        if (cx >= spriteGridW || cy >= spriteGridH) return null;
-        int[] candidates = spriteGridCells[cy * spriteGridW + cx];
+        if (cx >= grid.gridW || cy >= grid.gridH) return null;
+        int[] candidates = grid.cells[cy * grid.gridW + cx];
         if (candidates == null) return null;
         for (int index : candidates) {
-            SpriteEntry se = sprites.get(index);
+            SpriteEntry se = grid.sprites[index];
             if (px >= se.pixX && px < se.pixX + se.pixW
                     && py >= se.pixY && py < se.pixY + se.pixH) {
                 return se;
@@ -1445,33 +1687,55 @@ public class BlockTextureManager implements TerrainTexturePolicy, TerrainMateria
         return null;
     }
 
-    private void buildSpriteGrid() {
-        int gw = Math.max(1, (atlasW + SPRITE_GRID_CELL - 1) / SPRITE_GRID_CELL);
-        int gh = Math.max(1, (atlasH + SPRITE_GRID_CELL - 1) / SPRITE_GRID_CELL);
-        int[][] cells = new int[gw * gh][];
-        for (int i = 0; i < sprites.size(); i++) {
-            SpriteEntry se = sprites.get(i);
-            int x0 = Math.max(0, se.pixX / SPRITE_GRID_CELL);
-            int y0 = Math.max(0, se.pixY / SPRITE_GRID_CELL);
-            int x1 = Math.min(gw - 1, (se.pixX + se.pixW - 1) / SPRITE_GRID_CELL);
-            int y1 = Math.min(gh - 1, (se.pixY + se.pixH - 1) / SPRITE_GRID_CELL);
-            for (int cy = y0; cy <= y1; cy++) {
-                for (int cx = x0; cx <= x1; cx++) {
-                    int cell = cy * gw + cx;
-                    int[] existing = cells[cell];
-                    if (existing == null) {
-                        cells[cell] = new int[] { i };
-                    } else {
-                        int[] grown = Arrays.copyOf(existing, existing.length + 1);
-                        grown[existing.length] = i;
-                        cells[cell] = grown;
+    /**
+     * Builds and publishes the lookup grid under the grid lock, unless a
+     * cleanup/rebuild already moved the generation on. Returns the published
+     * grid, or null when there is nothing to look up in this generation.
+     */
+    private SpriteGrid buildSpriteGrid(int generation) {
+        synchronized (spriteGridLock) {
+            if (spriteGridGeneration != generation) {
+                return null;
+            }
+            SpriteGrid existing = spriteGrid;
+            if (existing != null) {
+                return existing;
+            }
+            int width = atlasW;
+            int height = atlasH;
+            if (sprites.isEmpty() || width <= 0 || height <= 0) {
+                return null;
+            }
+            SpriteEntry[] snapshot =
+                    sprites.toArray(new SpriteEntry[0]);
+            int gw = Math.max(1, (width + SPRITE_GRID_CELL - 1) / SPRITE_GRID_CELL);
+            int gh = Math.max(1, (height + SPRITE_GRID_CELL - 1) / SPRITE_GRID_CELL);
+            int[][] cells = new int[gw * gh][];
+            for (int i = 0; i < snapshot.length; i++) {
+                SpriteEntry se = snapshot[i];
+                int x0 = Math.max(0, se.pixX / SPRITE_GRID_CELL);
+                int y0 = Math.max(0, se.pixY / SPRITE_GRID_CELL);
+                int x1 = Math.min(gw - 1, (se.pixX + se.pixW - 1) / SPRITE_GRID_CELL);
+                int y1 = Math.min(gh - 1, (se.pixY + se.pixH - 1) / SPRITE_GRID_CELL);
+                for (int cy = y0; cy <= y1; cy++) {
+                    for (int cx = x0; cx <= x1; cx++) {
+                        int cell = cy * gw + cx;
+                        int[] cellSprites = cells[cell];
+                        if (cellSprites == null) {
+                            cells[cell] = new int[] { i };
+                        } else {
+                            int[] grown = Arrays.copyOf(
+                                    cellSprites, cellSprites.length + 1);
+                            grown[cellSprites.length] = i;
+                            cells[cell] = grown;
+                        }
                     }
                 }
             }
+            SpriteGrid grid = new SpriteGrid(width, height, gw, gh, cells, snapshot);
+            spriteGrid = grid;
+            return grid;
         }
-        spriteGridW = gw;
-        spriteGridH = gh;
-        spriteGridCells = cells;
     }
 
     /**

@@ -54,7 +54,10 @@ abstract class WorldRendererForgeMixin {
                             + "Lnet/minecraft/world/level/BlockAndTintGetter;"
                             + "Lcom/mojang/blaze3d/vertex/PoseStack;"
                             + "Lcom/mojang/blaze3d/vertex/VertexConsumer;"
-                            + "Lnet/minecraftforge/client/model/data/ModelData;)V"))
+                            + "Lnet/minecraftforge/client/model/data/ModelData;)V",
+                    // Forge-added overload: keep the readable name in
+                    // production instead of letting the refmap rewrite it.
+                    remap = false))
     private void rtxremix$captureBlockDamageInPlace(
             BlockRenderDispatcher dispatcher,
             BlockState state,
@@ -64,9 +67,18 @@ abstract class WorldRendererForgeMixin {
             VertexConsumer consumer,
             ModelData modelData,
             Operation<Void> original) {
+        SortedSet<BlockDestructionProgress> progress =
+                destructionProgress.get(pos.asLong());
+        if (progress == null || progress.isEmpty()) {
+            // Another mod changed the call timing, or the entry was removed
+            // this frame; without a stage there is nothing to capture.
+            original.call(
+                    dispatcher, state, pos, world, matrices, consumer, modelData);
+            return;
+        }
         boolean captured = MinecraftRuntime.captureBlockDamageInPlace(
                 pos,
-                destructionProgress.get(pos.asLong()).last().getProgress(),
+                progress.last().getProgress(),
                 (captureMatrices, captureConsumer) -> original.call(
                         dispatcher,
                         state,
@@ -90,7 +102,9 @@ abstract class WorldRendererForgeMixin {
                             + "Lnet/minecraft/client/renderer/MultiBufferSource$BufferSource;"
                             + "Lnet/minecraft/client/renderer/LightTexture;"
                             + "Lnet/minecraft/client/Camera;F"
-                            + "Lnet/minecraft/client/renderer/culling/Frustum;)V"))
+                            + "Lnet/minecraft/client/renderer/culling/Frustum;)V",
+                    // Forge-added overload, as above.
+                    remap = false))
     private void rtxremix$skipVanillaParticleDraw(
             ParticleEngine particles,
             PoseStack poseStack,

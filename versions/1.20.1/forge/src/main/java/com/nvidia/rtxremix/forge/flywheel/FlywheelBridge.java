@@ -80,17 +80,58 @@ public final class FlywheelBridge {
     private static volatile boolean engineHookLogged;
     private static volatile boolean drawHookLogged;
 
+    /**
+     * Set after any entry point throws: the bridge then stays out of Flywheel's
+     * render path for the rest of the session instead of throwing (or logging)
+     * every frame. A version-drift {@link NoClassDefFoundError} lands here too.
+     */
+    private static volatile boolean disabled;
+
+    public static boolean isDisabled() {
+        return disabled;
+    }
+
+    private static volatile boolean backendOverrideLogged;
+
+    /** One-time log for FlywheelBackendChoiceMixin forcing the instancing backend. */
+    public static void logBackendOverrideOnce(Object configured) {
+        if (backendOverrideLogged) return;
+        backendOverrideLogged = true;
+        LOGGER.info("[flywheel] Forcing Flywheel instancing backend under RTX "
+                + "(configured/default backend {} is overridden, including an explicit "
+                + "choice of the default; pick a non-default backend to opt out)",
+                configured);
+    }
+
+    /** One-time self-disable after an entry-point failure. Never throws. */
+    public static void disableAfterError(String entry, Throwable t) {
+        if (disabled) return;
+        disabled = true;
+        LOGGER.error("[flywheel] Bridge disabled for this session after error in {}: {}",
+                entry, t.toString(), t);
+    }
+
+    /** Best-effort cleanup after self-disable so mirrored instances do not linger. */
+    private static void resetAfterDisable() {
+        try {
+            INSTANCE.reset("bridge disabled after error");
+        } catch (Throwable ignored) {
+            // Already disabled and logged; cleanup must not throw into Flywheel.
+        }
+    }
+
     /** Called at the head of {@code EngineImpl.render(RenderContext)}. */
     public static void onEngineRender(EngineImpl engine, RenderContext context) {
-        if (!engineHookLogged) {
-            engineHookLogged = true;
-            LOGGER.info("[flywheel] EngineImpl.render hook is live (origin={}, partialTick={})",
-                    engine == null ? "null" : engine.renderOrigin(),
-                    context == null ? "null" : context.partialTick());
-        }
-        frameContext = context;
-        if (engine == null || context == null) return;
+        if (disabled) return;
         try {
+            if (!engineHookLogged) {
+                engineHookLogged = true;
+                LOGGER.info("[flywheel] EngineImpl.render hook is live (origin={}, partialTick={})",
+                        engine == null ? "null" : engine.renderOrigin(),
+                        context == null ? "null" : context.partialTick());
+            }
+            frameContext = context;
+            if (engine == null || context == null) return;
             net.minecraft.core.Vec3i origin = engine.renderOrigin();
             if (origin != null) {
                 originX = origin.getX();
@@ -102,31 +143,47 @@ public final class FlywheelBridge {
                 ticks = accessor.flywheel$getTicks();
             }
             renderSeconds = (ticks + context.partialTick()) / 20.0f;
-        } catch (RuntimeException e) {
-            reportError("frame capture", e);
+        } catch (Throwable t) {
+            disableAfterError("engine render hook", t);
+            resetAfterDisable();
         }
     }
 
     /** Called at the head of {@code EngineImpl.delete()}. */
     public static void onEngineDelete(EngineImpl engine) {
         frameContext = null;
-        INSTANCE.reset("engine deleted");
+        try {
+            INSTANCE.activeLevel = null;
+            INSTANCE.reset("engine deleted");
+        } catch (Throwable t) {
+            disableAfterError("engine delete hook", t);
+        }
     }
 
     /** Called at the head of {@code InstancedDrawManager.render(LightStorage, EnvironmentStorage)}. */
     public static void onDrawManagerRender(InstancedDrawManager manager, List<InstancedDraw> activeDraws) {
-        if (!drawHookLogged) {
-            drawHookLogged = true;
-            LOGGER.info("[flywheel] InstancedDrawManager.render hook is live ({} draws registered)",
-                    activeDraws == null ? -1 : activeDraws.size());
+        if (disabled) return;
+        try {
+            if (!drawHookLogged) {
+                drawHookLogged = true;
+                LOGGER.info("[flywheel] InstancedDrawManager.render hook is live ({} draws registered)",
+                        activeDraws == null ? -1 : activeDraws.size());
+            }
+            if (activeDraws == null) return;
+            INSTANCE.submit(activeDraws);
+        } catch (Throwable t) {
+            disableAfterError("draw manager render hook", t);
+            resetAfterDisable();
         }
-        if (activeDraws == null) return;
-        INSTANCE.submit(activeDraws);
     }
 
     /** Called at the head of {@code InstancedDrawManager.delete()}. */
     public static void onDrawManagerDelete(InstancedDrawManager manager) {
-        INSTANCE.reset("draw manager deleted");
+        try {
+            INSTANCE.reset("draw manager deleted");
+        } catch (Throwable t) {
+            disableAfterError("draw manager delete hook", t);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -137,22 +194,32 @@ public final class FlywheelBridge {
     private int lastAtlasRevision = -1;
     private long frame;
 
+    /** Frames a failed resolve is cached before it is retried. */
+    private static final long RETRY_FRAMES = 100;
+
     private final IdentityHashMap<InstancedDraw, DrawState> drawStates = new IdentityHashMap<>();
-    /** Flywheel Mesh -> (Flywheel Material -> entry); both keyed by identity. */
+    /**
+     * Flywheel Mesh -> (Flywheel Material -> entry); both keyed by identity.
+     * Entries are stamped with the frame a live draw last used them and swept
+     * when unseen, so the caches stay bounded by the live draw set.
+     */
     private final IdentityHashMap<Object, IdentityHashMap<Object, MeshEntry>> meshCache = new IdentityHashMap<>();
-    /** Flywheel Material -> atlas RemixMaterial (owned by BlockTextureManager, not by us). */
-    private final IdentityHashMap<Object, RemixMaterial> materialCache = new IdentityHashMap<>();
-    private final IdentityHashMap<Object, Boolean> failedMaterials = new IdentityHashMap<>();
-    private final IdentityHashMap<Object, FlywheelInstanceDecoder> decoders = new IdentityHashMap<>();
-    private final IdentityHashMap<Object, Boolean> failedDecoders = new IdentityHashMap<>();
+    /** Flywheel Material -> atlas RemixMaterial entry (material owned by BlockTextureManager). */
+    private final IdentityHashMap<Object, MaterialEntry> materialCache = new IdentityHashMap<>();
+    private final IdentityHashMap<Object, DecoderEntry> decoders = new IdentityHashMap<>();
     private final float[] decodeOut = new float[12];
+    /** Scratch set of meshes still referenced by live draw states/slots during a sweep. */
+    private final IdentityHashMap<RemixMesh, Boolean> inUseMeshes = new IdentityHashMap<>();
 
     private int errorLogCount;
     private int materialFailureLogCount;
     private int meshFailureLogCount;
+    private int decoderFailureLogCount;
     private boolean summaryLogged;
     private boolean submitLogged;
     private boolean createdSlotThisFrame;
+    /** True once guard-hidden; avoids re-hiding every frame while a guard holds. */
+    private boolean sceneHidden;
 
     private int guardLogMask;
 
@@ -163,40 +230,57 @@ public final class FlywheelBridge {
     }
 
     private void submit(List<InstancedDraw> activeDraws) {
+        // Every guard must leave the scene clean: mirrored instances from an
+        // earlier frame must not linger as ghosts while a guard holds. With no
+        // API to hide through (or the world gone) that means reset; with an API
+        // it means hide once and keep state for when the guard lifts.
         RemixRenderer renderer = MinecraftRuntime.renderer();
         if (renderer == null || !renderer.isInitialized()) {
             logGuardOnce(1, "waiting for Remix renderer init");
+            if (!drawStates.isEmpty()) reset("renderer unavailable");
             return;
         }
         RemixAPI api = renderer.getRemixApi();
         if (api == null) {
             logGuardOnce(2, "Remix API not available yet");
+            if (!drawStates.isEmpty()) reset("Remix API unavailable");
             return;
         }
         if (!MinecraftRuntime.isRtxEnabled() || !MinecraftRuntime.isWorldEnabled()) {
             logGuardOnce(4, "RTX capture or world capture disabled, hiding mirrored instances");
-            hideAll(api);
+            hideAllOnce(api);
             return;
         }
         RenderContext context = frameContext;
         if (context == null) {
             logGuardOnce(8, "no frame context yet (engine render hook not seen)");
+            if (!drawStates.isEmpty() || activeLevel != null) {
+                activeLevel = null;
+                reset("frame context gone");
+            }
             return;
         }
         Object level = context.level();
         if (level == null) {
             logGuardOnce(16, "render context has no level");
+            if (!drawStates.isEmpty() || activeLevel != null) {
+                activeLevel = null;
+                reset("level gone");
+            }
             return;
         }
         BlockTextureManager textures = BlockTextureManager.get();
         if (textures == null || !textures.isInitialized()) {
             logGuardOnce(32, "block texture manager not initialized yet");
+            hideAllOnce(api);
             return;
         }
         if (RemixMeshStore.get() == null || RemixInstanceStore.get() == null) {
             logGuardOnce(64, "Remix mesh/instance stores not ready yet");
+            hideAllOnce(api);
             return;
         }
+        sceneHidden = false;
 
         if (level != activeLevel) {
             reset("world changed");
@@ -236,6 +320,7 @@ public final class FlywheelBridge {
                 it.remove();
             }
         }
+        sweepCaches();
 
         if (createdSlotThisFrame && !summaryLogged) {
             summaryLogged = true;
@@ -253,34 +338,26 @@ public final class FlywheelBridge {
     }
 
     private void submitDraw(RemixAPI api, DrawState state, InstancedDraw draw, BlockTextureManager textures) {
+        // Resolve every frame through the stamped caches (cheap identity hits):
+        // a failed resolve is retried after RETRY_FRAMES and an externally
+        // destroyed material/mesh is detected and rebuilt, instead of the draw
+        // being pinned to its first source objects forever.
         Material material = draw.material();
-        if (state.materialSource != material) {
-            state.materialSource = material;
-            state.material = material == null ? null : resolveMaterial(material, textures);
-            state.materialFailed = material != null && state.material == null;
-            state.meshSource = null;
-            state.mesh = null;
-            state.meshFailed = false;
-        }
+        state.material = material == null ? null : resolveMaterial(material, textures);
         if (state.material == null) {
+            state.mesh = null;
             destroySlots(state);
             return;
         }
         MeshPool.PooledMesh pooled = draw.mesh();
         if (pooled == null || pooled.isInvalid()) {
+            state.mesh = null;
             destroySlots(state);
             return;
         }
         Object flywheelMesh = ((FlywheelPooledMeshAccessor) pooled).rtxremix$mesh();
-        if (state.meshSource != flywheelMesh) {
-            state.meshSource = flywheelMesh;
-            state.mesh = null;
-            state.meshFailed = false;
-            if (flywheelMesh != null) {
-                state.mesh = resolveMesh(flywheelMesh, material, state.material, textures);
-                state.meshFailed = state.mesh == null;
-            }
-        }
+        state.mesh = flywheelMesh == null ? null
+                : resolveMesh(flywheelMesh, material, state.material, textures);
         if (state.mesh == null) {
             destroySlots(state);
             return;
@@ -312,6 +389,12 @@ public final class FlywheelBridge {
             if (instance == null) continue;
 
             Slot slot = state.slots.get(handleObject);
+            if (slot != null && slot.instance.isDeletedFast()) {
+                // Destroyed outside the bridge (store shutdown/rebuild): drop
+                // the dead slot and recreate below instead of drawing it.
+                state.slots.remove(handleObject);
+                slot = null;
+            }
             if (slot == null) {
                 RemixInstance created = instanceStore.create(new RemixInstance(state.mesh));
                 slot = new Slot(created, state.mesh);
@@ -322,7 +405,16 @@ public final class FlywheelBridge {
                 slot.mesh = state.mesh;
             }
             slot.seenFrame = frame;
-            if (!decoder.decode(instance, renderSeconds, originX, originY, originZ, out)) continue;
+            if (!decoder.decode(instance, renderSeconds, originX, originY, originZ, out)) {
+                // Do not leave the previous transform on screen as a ghost. A
+                // never-drawn slot is simply not submitted; either way the next
+                // successful decode re-adds it via drawFast.
+                if (slot.hasMatrix) {
+                    slot.instance.hideFromScene(api);
+                    slot.hasMatrix = false;
+                }
+                continue;
+            }
             if (!slot.hasMatrix || !sameMatrix(slot.transform.matrix, out)) {
                 System.arraycopy(out, 0, slot.transform.matrix, 0, 12);
                 slot.hasMatrix = true;
@@ -349,9 +441,20 @@ public final class FlywheelBridge {
 
     private RemixMaterial resolveMaterial(Material material, BlockTextureManager textures) {
         Object key = material;
-        RemixMaterial cached = materialCache.get(key);
-        if (cached != null) return cached;
-        if (failedMaterials.containsKey(key)) return null;
+        MaterialEntry entry = materialCache.get(key);
+        if (entry != null) {
+            entry.lastSeenFrame = frame;
+            if (!entry.failed && entry.material != null && !entry.material.isDeleted()) {
+                return entry.material;
+            }
+            if (entry.failed && frame - entry.failedFrame < RETRY_FRAMES) return null;
+            // Failed long enough ago to retry, or the cached atlas material was
+            // destroyed outside the bridge: fall through and resolve again.
+        } else {
+            entry = new MaterialEntry();
+            entry.lastSeenFrame = frame;
+            materialCache.put(key, entry);
+        }
 
         RemixMaterial result = null;
         try {
@@ -379,7 +482,9 @@ public final class FlywheelBridge {
             reportError("material lookup", e);
         }
         if (result == null) {
-            failedMaterials.put(key, Boolean.TRUE);
+            entry.material = null;
+            entry.failed = true;
+            entry.failedFrame = frame;
             if (materialFailureLogCount < 8) {
                 materialFailureLogCount++;
                 LOGGER.info("[flywheel] Skipping Flywheel material (texture={}, transparency={}, cutout={}, shaders={})",
@@ -387,7 +492,8 @@ public final class FlywheelBridge {
             }
             return null;
         }
-        materialCache.put(key, result);
+        entry.material = result;
+        entry.failed = false;
         return result;
     }
 
@@ -403,41 +509,68 @@ public final class FlywheelBridge {
             meshCache.put(flywheelMesh, byMaterial);
         }
         MeshEntry entry = byMaterial.get(material);
-        if (entry != null) return entry.failed ? null : entry.mesh;
-
-        entry = new MeshEntry();
+        if (entry != null) {
+            entry.lastSeenFrame = frame;
+            if (!entry.failed && entry.mesh != null && !entry.mesh.isDeleted()) {
+                return entry.mesh;
+            }
+            if (entry.failed && frame - entry.failedFrame < RETRY_FRAMES) return null;
+            // Retry a stale failure, or rebuild a mesh destroyed outside the
+            // bridge (already deleted, so nothing to destroy here; slots still
+            // referencing it migrate to the rebuilt mesh before drawing).
+            entry.mesh = null;
+            entry.failed = false;
+        } else {
+            entry = new MeshEntry();
+            entry.lastSeenFrame = frame;
+            byMaterial.put(material, entry);
+        }
         try {
             RemixMesh raw = FlywheelMeshBuilder.build(
                     (dev.engine_room.flywheel.api.model.Mesh) flywheelMesh, remixMaterial, textures);
             if (raw == null) {
                 entry.failed = true;
+                entry.failedFrame = frame;
             } else {
                 entry.mesh = RemixMeshStore.get().create(raw);
             }
         } catch (RuntimeException e) {
             entry.failed = true;
+            entry.failedFrame = frame;
             if (meshFailureLogCount < 8) {
                 meshFailureLogCount++;
                 LOGGER.warn("[flywheel] Failed to build Remix mesh from Flywheel mesh: {}", e.toString());
             }
         }
-        byMaterial.put(material, entry);
         return entry.failed ? null : entry.mesh;
     }
 
     private FlywheelInstanceDecoder resolveDecoder(InstanceType<?> type) {
         Object key = type;
-        FlywheelInstanceDecoder decoder = decoders.get(key);
-        if (decoder != null) return decoder;
-        if (failedDecoders.containsKey(key)) return null;
-        decoder = FlywheelInstanceDecoder.tryCreate(type);
+        DecoderEntry entry = decoders.get(key);
+        if (entry != null) {
+            entry.lastSeenFrame = frame;
+            if (!entry.failed) return entry.decoder;
+            if (frame - entry.failedFrame < RETRY_FRAMES) return null;
+        } else {
+            entry = new DecoderEntry();
+            entry.lastSeenFrame = frame;
+            decoders.put(key, entry);
+        }
+        FlywheelInstanceDecoder decoder = FlywheelInstanceDecoder.tryCreate(type);
         if (decoder == null) {
-            failedDecoders.put(key, Boolean.TRUE);
-            LOGGER.warn("[flywheel] Unsupported Flywheel instance type {} skipped by the Remix bridge",
-                    type == null ? "null" : type.vertexShader());
+            entry.decoder = null;
+            entry.failed = true;
+            entry.failedFrame = frame;
+            if (decoderFailureLogCount < 8) {
+                decoderFailureLogCount++;
+                LOGGER.warn("[flywheel] Unsupported Flywheel instance type {} skipped by the Remix bridge",
+                        type == null ? "null" : type.vertexShader());
+            }
             return null;
         }
-        decoders.put(key, decoder);
+        entry.decoder = decoder;
+        entry.failed = false;
         return decoder;
     }
 
@@ -445,17 +578,80 @@ public final class FlywheelBridge {
     // Scene lifecycle
     // ------------------------------------------------------------------
 
-    /** Hides every retained instance while Remix or world capture is disabled. */
-    private void hideAll(RemixAPI api) {
-        if (drawStates.isEmpty()) return;
+    /** Hides every retained instance once, until submission resumes. */
+    private void hideAllOnce(RemixAPI api) {
+        if (sceneHidden || drawStates.isEmpty()) return;
         try {
             for (DrawState state : drawStates.values()) {
                 for (Slot slot : state.slots.values()) {
-                    slot.instance.hideFromScene(api);
+                    if (!slot.instance.isDeletedFast()) slot.instance.hideFromScene(api);
                 }
             }
+            sceneHidden = true;
         } catch (RuntimeException e) {
+            // Leave sceneHidden unset so the next frame retries the hide.
             reportError("hide", e);
+        }
+    }
+
+    /**
+     * Evicts cache entries no live draw used this frame, destroying the Remix
+     * mesh / closing the decoder they own. A mesh still referenced by a live
+     * draw state or slot (e.g. its draw threw before resolving this frame) is
+     * kept until that reference goes away, so eviction never destroys a mesh
+     * a retained instance may still submit; such entries are bounded by the
+     * live draw set. Failed entries a live draw keeps hitting stay stamped
+     * and are retried after {@link #RETRY_FRAMES}.
+     */
+    private void sweepCaches() {
+        inUseMeshes.clear();
+        for (DrawState state : drawStates.values()) {
+            if (state.mesh != null) inUseMeshes.put(state.mesh, Boolean.TRUE);
+            for (Slot slot : state.slots.values()) {
+                if (slot.mesh != null && slot.mesh != state.mesh) {
+                    inUseMeshes.put(slot.mesh, Boolean.TRUE);
+                }
+            }
+        }
+        Iterator<Map.Entry<Object, IdentityHashMap<Object, MeshEntry>>> meshIt =
+                meshCache.entrySet().iterator();
+        while (meshIt.hasNext()) {
+            IdentityHashMap<Object, MeshEntry> byMaterial = meshIt.next().getValue();
+            Iterator<MeshEntry> entryIt = byMaterial.values().iterator();
+            while (entryIt.hasNext()) {
+                MeshEntry entry = entryIt.next();
+                if (entry.lastSeenFrame == frame) continue;
+                if (entry.mesh != null && inUseMeshes.containsKey(entry.mesh)) continue;
+                destroyMesh(entry.mesh);
+                entryIt.remove();
+            }
+            if (byMaterial.isEmpty()) meshIt.remove();
+        }
+        inUseMeshes.clear();
+        materialCache.values().removeIf(entry -> entry.lastSeenFrame != frame);
+        Iterator<DecoderEntry> decoderIt = decoders.values().iterator();
+        while (decoderIt.hasNext()) {
+            DecoderEntry entry = decoderIt.next();
+            if (entry.lastSeenFrame == frame) continue;
+            closeDecoder(entry.decoder);
+            decoderIt.remove();
+        }
+    }
+
+    private static void destroyMesh(RemixMesh mesh) {
+        if (mesh == null) return;
+        try {
+            if (!mesh.isDeleted()) mesh.destroy();
+        } catch (RuntimeException e) {
+            reportError("mesh destroy", e);
+        }
+    }
+
+    private static void closeDecoder(FlywheelInstanceDecoder decoder) {
+        if (decoder == null) return;
+        try {
+            decoder.close();
+        } catch (RuntimeException ignored) {
         }
     }
 
@@ -483,33 +679,25 @@ public final class FlywheelBridge {
         drawStates.clear();
         for (IdentityHashMap<Object, MeshEntry> byMaterial : meshCache.values()) {
             for (MeshEntry entry : byMaterial.values()) {
-                if (entry.mesh != null) {
-                    try {
-                        if (!entry.mesh.isDeleted()) entry.mesh.destroy();
-                    } catch (RuntimeException e) {
-                        reportError("mesh destroy", e);
-                    }
-                }
+                destroyMesh(entry.mesh);
             }
         }
         meshCache.clear();
         materialCache.clear();
-        failedMaterials.clear();
-        for (FlywheelInstanceDecoder decoder : decoders.values()) {
-            try {
-                decoder.close();
-            } catch (RuntimeException ignored) {
-            }
+        for (DecoderEntry entry : decoders.values()) {
+            closeDecoder(entry.decoder);
         }
         decoders.clear();
-        failedDecoders.clear();
+        inUseMeshes.clear();
         errorLogCount = 0;
         materialFailureLogCount = 0;
         meshFailureLogCount = 0;
+        decoderFailureLogCount = 0;
         guardLogMask = 0;
         summaryLogged = false;
         submitLogged = false;
         createdSlotThisFrame = false;
+        sceneHidden = false;
         LOGGER.debug("[flywheel] Bridge state reset ({})", reason);
     }
 
@@ -520,7 +708,7 @@ public final class FlywheelBridge {
         return true;
     }
 
-    private static void reportError(String what, RuntimeException e) {
+    private static void reportError(String what, Throwable e) {
         FlywheelBridge bridge = INSTANCE;
         bridge.errorLogCount++;
         if (bridge.errorLogCount <= 5 || (bridge.errorLogCount % 600) == 0) {
@@ -538,15 +726,27 @@ public final class FlywheelBridge {
     private static final class MeshEntry {
         RemixMesh mesh;
         boolean failed;
+        long failedFrame;
+        long lastSeenFrame;
+    }
+
+    private static final class MaterialEntry {
+        RemixMaterial material;
+        boolean failed;
+        long failedFrame;
+        long lastSeenFrame;
+    }
+
+    private static final class DecoderEntry {
+        FlywheelInstanceDecoder decoder;
+        boolean failed;
+        long failedFrame;
+        long lastSeenFrame;
     }
 
     private static final class DrawState {
-        Object materialSource;
         RemixMaterial material;
-        boolean materialFailed;
-        Object meshSource;
         RemixMesh mesh;
-        boolean meshFailed;
         long seenFrame;
         final IdentityHashMap<Object, Slot> slots = new IdentityHashMap<>();
     }

@@ -13,18 +13,22 @@ import com.nvidia.rtxremix.RemixAPI;
  */
 public class RemixMeshStore extends RemixAssetStore<RemixMesh> {
 
-    private static RemixMeshStore INSTANCE;
+    private static volatile RemixMeshStore INSTANCE;
 
     private RemixMeshStore(RemixAPI api) { super(api); }
 
-    public static void init(RemixAPI api) { INSTANCE = new RemixMeshStore(api); }
+    /** Replaces the singleton, destroying the previous store's assets first. */
+    public static synchronized void init(RemixAPI api) {
+        shutdown();
+        INSTANCE = new RemixMeshStore(api);
+    }
 
     public static RemixMeshStore get() { return INSTANCE; }
 
-    public static void shutdown() {
-        if (INSTANCE == null) return;
-        INSTANCE.destroyAll();
+    public static synchronized void shutdown() {
+        RemixAssetStore<?> previous = INSTANCE;
         INSTANCE = null;
+        if (previous != null) previous.destroyAll();
     }
 
     @Override

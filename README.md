@@ -54,6 +54,13 @@
 > - Other known gaps: mods that bypass the vanilla model / `VertexConsumer` path
 >   with their own GL pipeline are still not captured, and Embeddium / Oculus
 >   conflict with the chunk and render capture and must be removed.
+> - The 1.21.1 chunk visibility optimisation (async visibility walk with a
+>   frustum index) and integrated-server chunk send pacing are **not ported**
+>   to 1.20.1: visibility uses vanilla's render-thread walk and chunk delivery
+>   is unpaced, which costs frame time at large render distances but does not
+>   change what is drawn. The related switches in `docs/TUNING.md`
+>   (`rtxremix.chunk.local*`, `rtxremix.vanillaVisibilityWalk`,
+>   `rtxremix.logVisibleSet`) are 1.21.1-only and have no effect on 1.20.1.
 > - The Lightfix mesh/material switches are wired on Forge as on Fabric, but
 >   its shader side only takes effect with the patched runtime produced by
 >   `lightfix/build_patched_runtime.py`; the stock runtime shipped in the

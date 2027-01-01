@@ -934,19 +934,28 @@ public class SkyRenderer {
     }
 
     public void reloadResources() {
-        destroyCelestialAssets();
-        celestialInitializationFailed = false;
+        try {
+            destroyCelestialAssets();
+        } finally {
+            celestialInitializationFailed = false;
+        }
     }
 
     private void destroyCelestialAssets() {
-        CELESTIAL_BLEND.freeNative();
-        celestialBlendPNext = 0;
-        destroyMeshes();
-        destroyAsset(sunMaterialAsset);
-        destroyAsset(moonMaterialAsset);
-        destroyAsset(starMaterialAsset);
-        destroyAsset(sunTextureAsset);
-        destroyAsset(moonTextureAsset);
+        RuntimeException failure = null;
+        try {
+            CELESTIAL_BLEND.freeNative();
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            celestialBlendPNext = 0;
+        }
+        failure = runStep(failure, this::destroyMeshes);
+        failure = runStep(failure, () -> destroyAsset(sunMaterialAsset));
+        failure = runStep(failure, () -> destroyAsset(moonMaterialAsset));
+        failure = runStep(failure, () -> destroyAsset(starMaterialAsset));
+        failure = runStep(failure, () -> destroyAsset(sunTextureAsset));
+        failure = runStep(failure, () -> destroyAsset(moonTextureAsset));
         sunMaterialAsset = null;
         moonMaterialAsset = null;
         starMaterialAsset = null;
@@ -955,17 +964,60 @@ public class SkyRenderer {
         lastSunOpacity = -1.0f;
         lastMoonOpacity = -1.0f;
         lastStarOpacity = -1.0f;
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     private void destroyMeshes() {
-        destroyAsset(sunMeshAsset);
-        sunMeshAsset = null;
-        for (int i = 0; i < moonMeshAssets.length; i++) {
-            destroyAsset(moonMeshAssets[i]);
-            moonMeshAssets[i] = null;
+        RuntimeException failure = null;
+        try {
+            destroyAsset(sunMeshAsset);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            sunMeshAsset = null;
         }
-        destroyAsset(starMeshAsset);
-        starMeshAsset = null;
+        for (int i = 0; i < moonMeshAssets.length; i++) {
+            try {
+                destroyAsset(moonMeshAssets[i]);
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            } finally {
+                moonMeshAssets[i] = null;
+            }
+        }
+        try {
+            destroyAsset(starMeshAsset);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            starMeshAsset = null;
+        }
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static RuntimeException runStep(RuntimeException failure, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException exception) {
+            return accumulate(failure, exception);
+        }
+        return failure;
+    }
+
+    private static RuntimeException accumulate(
+            RuntimeException failure, RuntimeException exception) {
+        if (exception == null) {
+            return failure;
+        }
+        if (failure == null) {
+            return exception;
+        }
+        failure.addSuppressed(exception);
+        return failure;
     }
 
     private static void destroyAsset(RemixAssetBase asset) {
@@ -1062,8 +1114,9 @@ public class SkyRenderer {
 
     /** Releases world-scoped Remix assets while preserving reusable atmospheric GL state. */
     public void cleanup() {
-        destroyCelestialAssets();
-        releaseSkyLights();
+        RuntimeException failure = null;
+        failure = runStep(failure, this::destroyCelestialAssets);
+        failure = runStep(failure, this::releaseSkyLights);
         currentWorld = null;
 
         if (overcastTextureHandle != 0) {
@@ -1076,6 +1129,9 @@ public class SkyRenderer {
         overcastTextureHandle = 0;
         overcastInitializationFailed = false;
         celestialInitializationFailed = false;
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     /**
@@ -1083,29 +1139,54 @@ public class SkyRenderer {
      * next frame publishes them from scratch for whatever sky the current world has.
      */
     private void releaseSkyLights() {
-        destroyAsset(skyDomeLightAsset);
-        skyDomeLightAsset = null;
-        destroyAsset(skyTextureAsset);
-        skyTextureAsset = null;
-        atmosphericTexturePatch.pixelData = null;
-        destroyAsset(overcastDomeLightAsset);
-        overcastDomeLightAsset = null;
-        destroyAsset(skyAmbientRectLight);
-        skyAmbientRectLight = null;
+        RuntimeException failure = null;
+        try {
+            destroyAsset(skyDomeLightAsset);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            skyDomeLightAsset = null;
+        }
+        try {
+            destroyAsset(skyTextureAsset);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            skyTextureAsset = null;
+            atmosphericTexturePatch.pixelData = null;
+        }
+        try {
+            destroyAsset(overcastDomeLightAsset);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            overcastDomeLightAsset = null;
+        }
+        try {
+            destroyAsset(skyAmbientRectLight);
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
+            skyAmbientRectLight = null;
+        }
         lastWeatherOpacity = -1f;
         lastWeatherIntensity = -1f;
         lastSkyDomeMultiplier = Float.NaN;
         atmosphericMeanR = 0.0f;
         atmosphericMeanG = 0.0f;
         atmosphericMeanB = 0.0f;
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     /** Releases world assets and process-lifetime atmospheric GL resources. */
     public void shutdown() {
-        try {
-            cleanup();
-        } finally {
-            atmosphericGenerator.destroy();
+        RuntimeException failure = null;
+        failure = runStep(failure, this::cleanup);
+        failure = runStep(failure, atmosphericGenerator::destroy);
+        if (failure != null) {
+            throw failure;
         }
     }
 }

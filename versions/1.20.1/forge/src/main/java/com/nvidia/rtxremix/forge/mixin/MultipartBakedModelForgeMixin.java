@@ -24,6 +24,7 @@ import org.apache.commons.lang3.tuple.Pair;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
@@ -34,14 +35,26 @@ abstract class MultipartBakedModelForgeMixin implements ForgeModelComposition {
     @Shadow @Final private List<Pair<Predicate<BlockState>, BakedModel>> selectors;
     @Shadow @Final private Map<BlockState, BitSet> selectorCache;
 
+    // selectors is final, so the answer never changes; cache it instead of
+    // rescanning every child for every block in a section. Section workers
+    // may race to fill it, which is harmless: they compute the same value.
+    @Unique private Boolean rtxremix$customChildrenCache;
+
     @Override
     public boolean rtxremix$hasCustomChildren() {
+        Boolean cached = rtxremix$customChildrenCache;
+        if (cached != null) {
+            return cached;
+        }
+        boolean result = false;
         for (Pair<Predicate<BlockState>, BakedModel> selector : selectors) {
             if (ForgeTerrainHooks.requiresExtendedModel(selector.getRight())) {
-                return true;
+                result = true;
+                break;
             }
         }
-        return false;
+        rtxremix$customChildrenCache = result;
+        return result;
     }
 
     @Inject(

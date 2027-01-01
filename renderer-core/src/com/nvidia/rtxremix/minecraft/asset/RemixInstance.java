@@ -18,6 +18,11 @@ import com.nvidia.rtxremix.Transform;
  *
  * <p>Create via {@link RemixInstanceStore#create(RemixAssetBase)}.
  * Destroy via the public {@link #destroy()} method.
+ *
+ * <p>Render-thread confined: the setters, {@link #drawFast}, {@link #hideFromScene}
+ * and {@link #destroy()} must all run on the render thread (the same invariant the
+ * rest of the renderer keeps for Remix handles), so the hot paths take no lock.
+ * Calling them from another thread races the retained scene state.
  */
 public class RemixInstance extends RemixAssetBase {
 
@@ -57,6 +62,7 @@ public class RemixInstance extends RemixAssetBase {
     }
 
     public RemixInstance setTransform(Transform transform) {
+        validateTransform(transform);
         this.transform = transform;
         this.sceneInfoDirty = true;
         return this;
@@ -71,9 +77,12 @@ public class RemixInstance extends RemixAssetBase {
 
     public RemixInstance setBlendExt(InstanceInfoBlendEXT ext) {
         if (this.blendExt == ext) return this;
+        // Free before the swap, while blendExt still names the extension
+        // that owns blendExtNative, so freeBlendExtNative can drop the
+        // pointer from that owner's cache.
+        freeBlendExtNative();
         this.blendExt = ext;
         this.sceneInfoDirty = true;
-        freeBlendExtNative();
         return this;
     }
 
@@ -102,24 +111,46 @@ public class RemixInstance extends RemixAssetBase {
      * destroyed) or INACTIVE_HANDLE (already removed).
      */
     public void hideFromScene(RemixAPI api) {
-        if (handle != 0 && handle != INACTIVE_HANDLE) {
+        if (handle > 0) {
             api.sceneInstanceRemove(handle);
             replaceNativeHandle(INACTIVE_HANDLE);
         }
     }
 
     private void submitRetained(RemixAPI api) {
-        if (mesh == null || mesh.isDeletedFast()) {
+        if (deletionFlag != DeletionReason.NOT_DELETED) {
+            throw new IllegalStateException("Trying to submit deleted RemixInstance(hash=0x"
+                    + Long.toHexString(hash) + ")");
+        }
+        if (handle == 0) {
+            throw new IllegalStateException("Trying to submit RemixInstance(hash=0x"
+                    + Long.toHexString(hash) + ") that was never created through its store");
+        }
+        if (mesh == null || mesh.isDeletedFast() || mesh.getHandleFast() <= 0) {
             throw new IllegalStateException("Trying to submit retained RemixInstance(hash=0x"
                     + Long.toHexString(hash) + ") with no live mesh");
         }
+        // The matrix array is public and may have been swapped since setTransform.
+        validateTransform(transform);
 
         if (handle == INACTIVE_HANDLE) {
             replaceNativeHandle(addSceneInstance(api));
             sceneInfoDirty = false;
-        } else if (sceneInfoDirty) {
-            updateSceneInstance(api, handle);
-            sceneInfoDirty = false;
+        } else if (handle > 0) {
+            if (sceneInfoDirty) {
+                updateSceneInstance(api, handle);
+                sceneInfoDirty = false;
+            }
+        } else {
+            throw new IllegalStateException("RemixInstance(hash=0x" + Long.toHexString(hash)
+                    + ") has invalid scene handle " + handle);
+        }
+    }
+
+    private static void validateTransform(Transform transform) {
+        if (transform == null || transform.matrix == null || transform.matrix.length < 12) {
+            throw new IllegalArgumentException(
+                    "RemixInstance transform must carry a 3x4 matrix (12 floats)");
         }
     }
 
@@ -141,8 +172,12 @@ public class RemixInstance extends RemixAssetBase {
 
     private void freeBlendExtNative() {
         if (blendExtNative == 0) return;
-        RemixBridge.freeExt(blendExtNative);
+        long ptr = blendExtNative;
         blendExtNative = 0;
+        // If this copy is the one cached in the extension, drop it there
+        // too, so a later freeNative() cannot double-free the pointer.
+        if (blendExt != null) blendExt.forgetNative(ptr);
+        RemixBridge.freeExt(ptr);
     }
 
     @Override
@@ -152,7 +187,7 @@ public class RemixInstance extends RemixAssetBase {
 
     @Override
     protected void doDestroy(RemixAPI api, long handle) {
-        if (handle != INACTIVE_HANDLE) {
+        if (handle > 0) {
             api.sceneInstanceRemove(handle);
         }
         freeBlendExtNative();

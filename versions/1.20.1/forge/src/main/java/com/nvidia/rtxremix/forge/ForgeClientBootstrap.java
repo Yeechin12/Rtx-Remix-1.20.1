@@ -242,7 +242,12 @@ final class ForgeClientBootstrap {
     }
 
     private static void onShutdown(GameShuttingDownEvent event) {
-        RUNTIME.onClientStopping();
+        // GameShuttingDownEvent also fires for the integrated server when a
+        // single-player world exits to the title screen; only the client
+        // event (isServer == false) means the renderer is going away.
+        if (!event.isServer()) {
+            RUNTIME.onClientStopping();
+        }
     }
 
     private static void onChunkUnload(ChunkEvent.Unload event) {

@@ -5,6 +5,7 @@
 package com.nvidia.rtxremix.fabric;
 
 import com.nvidia.rtxremix.minecraft.terrain.capture.SectionBlockData;
+import net.fabricmc.fabric.api.renderer.v1.material.BlendMode;
 import net.fabricmc.fabric.api.renderer.v1.material.RenderMaterial;
 import net.fabricmc.fabric.api.renderer.v1.mesh.Mesh;
 import net.fabricmc.fabric.api.renderer.v1.mesh.MutableQuadView;
@@ -236,7 +237,7 @@ final class FabricRenderContext implements RenderContext {
                 capturedColorIndex,
                 spriteId,
                 su0, sv0, su1, sv1,
-                "solid",
+                renderLayer(),
                 false, false
             ));
 
@@ -602,5 +603,28 @@ final class FabricRenderContext implements RenderContext {
         }
 
         TextureAtlasSprite getBakedSprite() { return bakedSprite; }
+
+        /**
+         * The terrain layer name for this quad, from the material's blend mode, in the set
+         * BlockQuadEmitter buckets by. No material, or BlendMode.DEFAULT (which by definition emulates
+         * the block state's own layer), yields null so the emitter falls back to the block's layer;
+         * writing "solid" here instead put every FRAPI translucent/cutout model in the opaque bucket.
+         */
+        private String renderLayer() {
+            if (materialVal == null) {
+                return null;
+            }
+            BlendMode blend = materialVal.blendMode();
+            if (blend == null) {
+                return null;
+            }
+            return switch (blend) {
+                case SOLID -> "solid";
+                case CUTOUT -> "cutout";
+                case CUTOUT_MIPPED -> "cutout_mipped";
+                case TRANSLUCENT -> "translucent";
+                case DEFAULT -> null;
+            };
+        }
     }
 }

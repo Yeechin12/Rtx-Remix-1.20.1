@@ -6,7 +6,6 @@ package com.nvidia.rtxremix.minecraft.mixin;
 
 import com.nvidia.rtxremix.minecraft.terrain.WorldRendererTerrainAccess;
 import com.nvidia.rtxremix.minecraft.terrain.SkippedSectionRebuilds;
-import com.nvidia.rtxremix.minecraft.terrain.LocalChunkBatchPacing;
 import com.nvidia.rtxremix.minecraft.MinecraftRuntime;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -28,6 +27,11 @@ import net.minecraft.world.level.chunk.ChunkStatus;
 
 /**
  * Section rebuild bookkeeping raised by the client chunk manager while RTX capture is on.
+ *
+ * <p>Unlike 1.21.1 there is no chunk-apply/unload timing here: the integrated-server send pacing that
+ * consumed those samples ({@code LocalChunkBatchPacing} via {@code ChunkDataSenderMixin}) is not ported
+ * to 1.20.1, which has no {@code PlayerChunkSender} to pace, so timing every chunk would be pure cost
+ * with no reader.
  */
 @Mixin(ClientChunkCache.class)
 public abstract class ClientChunkManagerMixin {
@@ -83,68 +87,6 @@ public abstract class ClientChunkManagerMixin {
         }
         if (Minecraft.getInstance().levelRenderer instanceof WorldRendererTerrainAccess access) {
             access.rtxremix$onNeighbourColumnInvalidated(x, z);
-        }
-    }
-
-    // loadChunkFromPacket runs only on the render thread, so one field carries the
-    // start time from the head to the return of each apply.
-    private static long rtxremix$applyStartNanos;
-
-    /**
-     * Times each chunk apply for {@link LocalChunkBatchPacing}, which sizes the
-     * integrated server's batches from what a chunk costs this thread.
-     */
-    @Inject(method = "replaceWithPacketData", at = @At("HEAD"))
-    private void rtxremix$beginApplyTiming(
-            int x,
-            int z,
-            FriendlyByteBuf buf,
-            CompoundTag nbt,
-            Consumer<ClientboundLevelChunkPacketData.BlockEntityTagOutput> consumer,
-            CallbackInfoReturnable<LevelChunk> cir) {
-        if (LocalChunkBatchPacing.ENABLED) {
-            rtxremix$applyStartNanos = System.nanoTime();
-        }
-    }
-
-    @Inject(method = "replaceWithPacketData", at = @At("RETURN"))
-    private void rtxremix$endApplyTiming(
-            int x,
-            int z,
-            FriendlyByteBuf buf,
-            CompoundTag nbt,
-            Consumer<ClientboundLevelChunkPacketData.BlockEntityTagOutput> consumer,
-            CallbackInfoReturnable<LevelChunk> cir) {
-        if (LocalChunkBatchPacing.ENABLED) {
-            LocalChunkBatchPacing.recordApplyNanos(System.nanoTime() - rtxremix$applyStartNanos);
-        }
-    }
-
-    // unload runs only on the render thread, so one pair of fields carries the start
-    // time and whether the column was held from the head to the return of each unload.
-    private static long rtxremix$unloadStartNanos;
-    private static boolean rtxremix$unloadIsReal;
-
-    /**
-     * Times each unload of a column the client holds for {@link LocalChunkBatchPacing},
-     * which paces the integrated server's unload packets from what one costs this
-     * thread. An unload of a column the client does not hold (already replaced, or
-     * outside its ring) does nothing and is not sampled.
-     */
-    @Inject(method = "drop", at = @At("HEAD"))
-    private void rtxremix$beginUnloadTiming(int chunkX, int chunkZ, CallbackInfo ci) {
-        if (!LocalChunkBatchPacing.UNLOAD_ENABLED) {
-            return;
-        }
-        ClientChunkCache self = (ClientChunkCache) (Object) this;
-        rtxremix$unloadIsReal = self.getChunk(chunkX, chunkZ, ChunkStatus.FULL, false) != null;
-        rtxremix$unloadStartNanos = System.nanoTime();
-    }
-
-    @Inject(method = "drop", at = @At("RETURN"))
-    private void rtxremix$endUnloadTiming(int chunkX, int chunkZ, CallbackInfo ci) {
-        if (LocalChunkBatchPacing.UNLOAD_ENABLED && rtxremix$unloadIsReal) {
-            LocalChunkBatchPacing.recordUnloadNanos(System.nanoTime() - rtxremix$unloadStartNanos);
         }
     }
 }
