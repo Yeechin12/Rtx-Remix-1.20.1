@@ -12,6 +12,7 @@ import dev.engine_room.flywheel.api.layout.FloatRepr;
 import dev.engine_room.flywheel.api.layout.IntegerRepr;
 import dev.engine_room.flywheel.api.layout.Layout;
 import dev.engine_room.flywheel.api.layout.LayoutBuilder;
+import dev.engine_room.flywheel.api.layout.VectorElementType;
 import net.minecraft.resources.ResourceLocation;
 import org.junit.jupiter.api.Test;
 import org.lwjgl.system.MemoryUtil;
@@ -172,9 +173,13 @@ class FlywheelInstanceDecoderTest {
     private static void writeVector(long ptr, Layout.Element element, float[] values, boolean normalizedByte) {
         if (element == null) return;
         long base = ptr + element.byteOffset();
+        boolean signedShort = element.type() instanceof VectorElementType vector
+                && vector.repr() == IntegerRepr.SHORT;
         for (int i = 0; i < values.length; i++) {
             if (normalizedByte) {
                 MemoryUtil.memPutByte(base + i, (byte) Math.round(values[i] * 127.0f));
+            } else if (signedShort) {
+                MemoryUtil.memPutShort(base + (long) i * 2, (short) values[i]);
             } else {
                 MemoryUtil.memPutFloat(base + (long) i * 4, values[i]);
             }
@@ -362,5 +367,49 @@ class FlywheelInstanceDecoderTest {
     @Test
     void shadowLayoutIsRejected() {
         assertNull(FlywheelInstanceDecoder.tryCreate(new TestType(shadowLayout())));
+    }
+
+    @Test
+    void orientedLayoutWithShortPivotIsRejected() {
+        Layout layout = LayoutBuilder.create()
+                .vector("position", FloatRepr.FLOAT, 3)
+                .vector("pivot", FloatRepr.FLOAT, 2)
+                .vector("rotation", FloatRepr.FLOAT, 4)
+                .build();
+        assertNull(FlywheelInstanceDecoder.tryCreate(new TestType(layout)));
+    }
+
+    @Test
+    void orientedLayoutWithMatrixPivotIsRejected() {
+        Layout layout = LayoutBuilder.create()
+                .vector("position", FloatRepr.FLOAT, 3)
+                .matrix("pivot", FloatRepr.FLOAT, 4)
+                .vector("rotation", FloatRepr.FLOAT, 4)
+                .build();
+        assertNull(FlywheelInstanceDecoder.tryCreate(new TestType(layout)));
+    }
+
+    @Test
+    void orientedLayoutDecodesSignedIntegerPosition() {
+        Layout layout = LayoutBuilder.create()
+                .vector("position", IntegerRepr.SHORT, 3)
+                .vector("pivot", FloatRepr.FLOAT, 3)
+                .vector("rotation", FloatRepr.FLOAT, 4)
+                .build();
+        FlywheelInstanceDecoder decoder = FlywheelInstanceDecoder.tryCreate(new TestType(layout));
+        assertNotNull(decoder);
+        try {
+            TestInstance instance = new TestInstance();
+            instance.position[0] = -2f;
+            instance.position[1] = 3f;
+            instance.position[2] = -4f;
+            float[] out = new float[12];
+            assertTrue(decoder.decode(instance, 0f, 0, 0, 0, out));
+            // Identity rotation about a zero pivot: translation is the signed
+            // position itself, not its bits reinterpreted as float.
+            assertPoint(new float[] { -2f, 3f, -4f }, out, 0f, 0f, 0f);
+        } finally {
+            decoder.close();
+        }
     }
 }

@@ -8,6 +8,7 @@ import dev.engine_room.flywheel.api.instance.InstanceType;
 import dev.engine_room.flywheel.api.instance.InstanceWriter;
 import dev.engine_room.flywheel.api.layout.ElementType;
 import dev.engine_room.flywheel.api.layout.FloatRepr;
+import dev.engine_room.flywheel.api.layout.IntegerRepr;
 import dev.engine_room.flywheel.api.layout.Layout;
 import dev.engine_room.flywheel.api.layout.MatrixElementType;
 import dev.engine_room.flywheel.api.layout.ScalarElementType;
@@ -148,6 +149,7 @@ final class FlywheelInstanceDecoder {
         switch (kind) {
             case ORIENTED -> {
                 if (positionElement == null || positionElement.components < 3
+                        || pivotElement == null || pivotElement.components < 3
                         || rotationElement == null || rotationElement.components < 4) {
                     return null;
                 }
@@ -342,15 +344,29 @@ final class FlywheelInstanceDecoder {
             ElementType type = element.type();
             if (type instanceof VectorElementType vector) {
                 ValueRepr repr = vector.repr();
+                if (!isDecodable(repr)) return null;
                 return new Element(element.byteOffset(), repr, vector.size(),
                         Math.max(1, repr.byteSize()), false);
             }
             if (type instanceof ScalarElementType scalar) {
                 ValueRepr repr = scalar.repr();
+                if (!isDecodable(repr)) return null;
                 return new Element(element.byteOffset(), repr, 1,
                         Math.max(1, repr.byteSize()), true);
             }
             return null;
+        }
+
+        /** Only representations {@link #readRepr} actually decodes; anything else
+         *  makes the element (and thus the layout) unsupported instead of being
+         *  misread as float bits. */
+        private static boolean isDecodable(ValueRepr repr) {
+            if (repr instanceof FloatRepr || repr instanceof UnsignedIntegerRepr) return true;
+            if (repr instanceof IntegerRepr) {
+                int byteSize = repr.byteSize();
+                return byteSize == 1 || byteSize == 2 || byteSize == 4;
+            }
+            return false;
         }
 
         float read(long base, int component) {
@@ -384,6 +400,17 @@ final class FlywheelInstanceDecoder {
                 case UNSIGNED_INT -> (float) (MemoryUtil.memGetInt(address) & 0xFFFFFFFFL);
             };
         }
-        return MemoryUtil.memGetFloat(address);
+        if (repr instanceof IntegerRepr) {
+            // Signed integer, sign-extended by the sized reads. Width comes from
+            // the repr itself; Element.of rejects widths other than 1/2/4.
+            return switch (repr.byteSize()) {
+                case 1 -> MemoryUtil.memGetByte(address);
+                case 2 -> MemoryUtil.memGetShort(address);
+                case 4 -> MemoryUtil.memGetInt(address);
+                default -> 0.0f;
+            };
+        }
+        // Unreachable: Element.of rejects undecodable representations.
+        return 0.0f;
     }
 }

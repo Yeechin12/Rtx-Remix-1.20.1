@@ -35,14 +35,44 @@ public class HardcodedVertex {
         return (floatToHalf(x) & 0xFFFF) | ((floatToHalf(y) & 0xFFFF) << 16);
     }
 
+    /**
+     * IEEE 754 binary16 bits of a float, rounded to nearest even, with
+     * subnormal results and NaN preserved. (The previous implementation
+     * truncated the mantissa, flushed subnormals to zero, and turned NaN
+     * into infinity, which could collapse small UV bounds to 0.)
+     */
     private static int floatToHalf(float f) {
         int bits = Float.floatToRawIntBits(f);
         int sign = (bits >>> 16) & 0x8000;
-        int expo = ((bits >>> 23) & 0xFF) - 112;
-        int mant = bits & 0x7FFFFF;
-        if (expo <= 0) return sign;
-        if (expo >= 31) return sign | 0x7C00;
-        return sign | (expo << 10) | (mant >>> 13);
+        int biased = (bits >>> 23) & 0xFF;
+        int mantissa = bits & 0x7FFFFF;
+        if (biased == 0xFF) {
+            return sign | 0x7C00 | (mantissa != 0 ? 0x200 | (mantissa >>> 13) : 0);
+        }
+        int exponent = biased - 127 + 15;
+        if (exponent >= 0x1F) {
+            return sign | 0x7C00;
+        }
+        if (exponent <= 0) {
+            if (exponent < -10) {
+                return sign;
+            }
+            mantissa |= 0x800000;
+            int shift = 14 - exponent;
+            int half = mantissa >> shift;
+            int remainder = mantissa & ((1 << shift) - 1);
+            int middle = 1 << (shift - 1);
+            if (remainder > middle || (remainder == middle && (half & 1) == 1)) {
+                half++;
+            }
+            return sign | half;
+        }
+        int half = (exponent << 10) | (mantissa >> 13);
+        int remainder = mantissa & 0x1FFF;
+        if (remainder > 0x1000 || (remainder == 0x1000 && (half & 1) == 1)) {
+            half++;
+        }
+        return sign | half;
     }
 
     public HardcodedVertex() {}
@@ -52,6 +82,12 @@ public class HardcodedVertex {
 
     /** Writes this vertex's fields into a direct ByteBuffer at its current position. */
     public void writeTo(ByteBuffer buf) {
+        if (buf == null || position == null || position.length < 3
+                || normal == null || normal.length < 3
+                || texcoord == null || texcoord.length < 2) {
+            throw new IllegalArgumentException(
+                    "Vertex buffer and position/normal/texcoord arrays must be present");
+        }
         buf.putFloat(position[0]).putFloat(position[1]).putFloat(position[2]);
         buf.putFloat(normal[0]).putFloat(normal[1]).putFloat(normal[2]);
         buf.putFloat(texcoord[0]).putFloat(texcoord[1]);

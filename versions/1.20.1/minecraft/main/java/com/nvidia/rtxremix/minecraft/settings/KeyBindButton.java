@@ -33,7 +33,38 @@ final class KeyBindButton extends Button {
                 ? Component.literal("> ").append(key.copy().withStyle(ChatFormatting.YELLOW))
                         .append(Component.literal(" <")).withStyle(ChatFormatting.YELLOW)
                 : key;
+        if (!listening && hasConflict()) {
+            // As in the Controls screen, a key another mapping also uses is shown red: both mappings
+            // fire on it (or the later registration shadows this one), which is easy to do by accident
+            // with a movement key or the left mouse button.
+            shown = shown.copy().withStyle(ChatFormatting.RED);
+        }
         setMessage(label.copy().append(Component.literal(": ")).append(shown));
+    }
+
+    /**
+     * Whether another mapping shares this binding's key. KeyMapping's own registry (ALL) is private, so
+     * this scans the options array the Controls screen lists, which holds the vanilla mappings and the
+     * mod mappings the loaders register there. The left mouse button counts as a conflict on its own:
+     * every click in game would also flip the switch, even with no other mapping on it.
+     */
+    private boolean hasConflict() {
+        if (binding.isUnbound()) {
+            return false;
+        }
+        if ("key.mouse.left".equals(binding.saveString())) {
+            return true;
+        }
+        Minecraft client = Minecraft.getInstance();
+        if (client == null || client.options == null) {
+            return false;
+        }
+        for (KeyMapping other : client.options.keyMappings) {
+            if (other != binding && binding.same(other)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Clears the key (the Unbind button next to this one). */

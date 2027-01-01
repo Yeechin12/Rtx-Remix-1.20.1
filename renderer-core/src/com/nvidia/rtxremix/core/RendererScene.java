@@ -67,6 +67,8 @@ public final class RendererScene implements AutoCloseable {
     private final RemixBlockOutlinePass blockOutline;
     private final LifecycleResources lifecycleResources;
     private boolean closed;
+    /** A close step failed: world/reload work stays blocked, close may retry. */
+    private boolean closeFailed;
 
     public RendererScene(
             RemixAssetStores assetStores,
@@ -176,16 +178,20 @@ public final class RendererScene implements AutoCloseable {
      * renderer infrastructure alive for the next world.
      */
     public void clearWorld() {
-        if (closed) {
+        if (closed || closeFailed) {
             return;
         }
-        lifecycleResources.clearTerrain();
-        lifecycleResources.clearSkyLights();
-        lifecycleResources.clearEntities();
-        lifecycleResources.clearBlockOutline();
-        lifecycleResources.cleanupParticles();
-        lifecycleResources.cleanupSky();
+        RuntimeException failure = null;
+        failure = runStep(failure, lifecycleResources::clearTerrain);
+        failure = runStep(failure, lifecycleResources::clearSkyLights);
+        failure = runStep(failure, lifecycleResources::clearEntities);
+        failure = runStep(failure, lifecycleResources::clearBlockOutline);
+        failure = runStep(failure, lifecycleResources::cleanupParticles);
+        failure = runStep(failure, lifecycleResources::cleanupSky);
         cleanupClouds("world cleanup");
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     /**
@@ -195,21 +201,25 @@ public final class RendererScene implements AutoCloseable {
      * all native Remix ownership and ordering remains canonical here.</p>
      */
     public void reloadResources(ResourceReloadHooks hooks) {
-        if (closed) {
+        if (closed || closeFailed) {
             return;
         }
         if (hooks == null) {
             throw new NullPointerException("hooks");
         }
-        lifecycleResources.reloadEntityMaterials();
-        hooks.discardEntityPoseSnapshots();
-        lifecycleResources.cleanupParticles();
-        lifecycleResources.cleanupParticleAtlas();
-        hooks.cleanupHostRenderResources();
-        lifecycleResources.clearTerrain();
-        lifecycleResources.reloadBlockTextures();
-        lifecycleResources.reloadSkyResources();
+        RuntimeException failure = null;
+        failure = runStep(failure, lifecycleResources::reloadEntityMaterials);
+        failure = runStep(failure, hooks::discardEntityPoseSnapshots);
+        failure = runStep(failure, lifecycleResources::cleanupParticles);
+        failure = runStep(failure, lifecycleResources::cleanupParticleAtlas);
+        failure = runStep(failure, hooks::cleanupHostRenderResources);
+        failure = runStep(failure, lifecycleResources::clearTerrain);
+        failure = runStep(failure, lifecycleResources::reloadBlockTextures);
+        failure = runStep(failure, lifecycleResources::reloadSkyResources);
         cleanupClouds("resource reload");
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     /**
@@ -223,28 +233,35 @@ public final class RendererScene implements AutoCloseable {
         if (closed) {
             return;
         }
+        RuntimeException failure = null;
+        failure = runStep(failure, lifecycleResources::shutdownSky);
+        failure = runStep(failure, lifecycleResources::closeSkyLights);
+        failure = runStep(failure, lifecycleResources::destroyTerrain);
+        failure = runStep(failure, lifecycleResources::closeEntities);
+        failure = runStep(failure, lifecycleResources::cleanupParticles);
+        failure = runStep(failure, lifecycleResources::cleanupParticleAtlas);
+        failure = runStep(failure, lifecycleResources::cleanupBlockTextures);
+        failure = runStep(failure, lifecycleResources::closeBlockOutline);
+        failure = runStep(failure, lifecycleResources::closeAssetStores);
+        if (failure != null) {
+            // Every step was attempted; keep the scene explicitly not-closed
+            // so the caller can retry the steps that failed.
+            closeFailed = true;
+            throw failure;
+        }
+        closeFailed = false;
         closed = true;
-
-        lifecycleResources.shutdownSky();
-        lifecycleResources.closeSkyLights();
-        lifecycleResources.destroyTerrain();
-        lifecycleResources.closeEntities();
-        lifecycleResources.cleanupParticles();
-        lifecycleResources.cleanupParticleAtlas();
-        lifecycleResources.cleanupBlockTextures();
-        lifecycleResources.closeBlockOutline();
-        lifecycleResources.closeAssetStores();
     }
 
     public void collectGarbage() {
-        if (!closed) {
+        if (!closed && !closeFailed) {
             lifecycleResources.collectGarbage();
         }
     }
 
     /** Flushes queued block-atlas animation patches to their canonical textures. */
     public void flushAtlasAnimations() {
-        if (closed) {
+        if (closed || closeFailed) {
             return;
         }
         lifecycleResources.flushAtlasAnimations();
@@ -284,6 +301,22 @@ public final class RendererScene implements AutoCloseable {
 
     public RemixBlockOutlinePass blockOutline() {
         return blockOutline;
+    }
+
+    /**
+     * Runs one teardown step in isolation, accumulating failures as suppressed
+     * exceptions so a single failing subsystem cannot strand the rest.
+     */
+    private static RuntimeException runStep(RuntimeException failure, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException exception) {
+            if (failure == null) {
+                return exception;
+            }
+            failure.addSuppressed(exception);
+        }
+        return failure;
     }
 
     private void cleanupClouds(String operation) {

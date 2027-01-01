@@ -450,14 +450,19 @@ public final class BlockQuadEmitter {
             List<BakedQuad> bakedQuads = model.getQuads(state, dir, random);
 
             for (BakedQuad bq : bakedQuads) {
-                stageBakedQuad(bq, layerName, state, world, lx, ly, lz);
+                stageBakedQuad(bq, layerName, layerName, state, world, lx, ly, lz);
             }
         }
 
         writer.flushBlock(texManager);
     }
 
-    private void stageBakedQuad(BakedQuad bq, String layerName,
+    /**
+     * @param layerName the layer this quad is bucketed under
+     * @param stateLayer classifyBlockLayer(state), which the glass lift judges by; on the custom-model
+     *                   path the two differ when the loader reports its own render type for the quad
+     */
+    private void stageBakedQuad(BakedQuad bq, String layerName, String stateLayer,
                                  BlockState state, BlockAndTintGetter world,
                                  float lx, float ly, float lz) {
         int[] vd = bq.getVertices();
@@ -470,7 +475,7 @@ public final class BlockQuadEmitter {
             tempUvs[v * 2]     = Float.intBitsToFloat(vd[off + 4]);
             tempUvs[v * 2 + 1] = Float.intBitsToFloat(vd[off + 5]);
         }
-        GlassContactFaces.lift(tempPositions, lx, ly, lz, world, state, mutablePos, liftPos);
+        GlassContactFaces.lift(tempPositions, lx, ly, lz, world, state, stateLayer, mutablePos, liftPos);
 
         int packedNormal = vd[7];
         float nx = (byte) (packedNormal & 0xFF) / 127f;
@@ -551,6 +556,7 @@ public final class BlockQuadEmitter {
         stageBakedQuad(
                 quad,
                 resolveCustomLayer(renderLayer, customQuadLayer),
+                customQuadLayer,
                 customCullState,
                 customCullWorld,
                 customQuadX,
@@ -591,8 +597,8 @@ public final class BlockQuadEmitter {
             if (fq.colorIndex() >= 0 && blockColors != null) {
                 color = tintFrapiColor(color, getBlockTint(state, world, fq.colorIndex()));
             }
-            String quadLayer = fq.renderLayer() != null ? fq.renderLayer() : layerName;
-            GlassContactFaces.lift(tempPositions, lx, ly, lz, world, state, mutablePos, liftPos);
+            String quadLayer = resolveCustomLayer(fq.renderLayer(), layerName);
+            GlassContactFaces.lift(tempPositions, lx, ly, lz, world, state, layerName, mutablePos, liftPos);
             writer.stageQuad(tempPositions, fq.uvs(), fq.nx(), fq.ny(), fq.nz(),
                     color, fq.spriteId(),
                     fq.spriteU0(), fq.spriteV0(), fq.spriteU1(), fq.spriteV1(),
@@ -723,7 +729,7 @@ public final class BlockQuadEmitter {
         if (!belowFluid.getType().isSame(fluidState.getType()) && !belowState.isSolidRender(world, fluidCheckPos)) {
             setPos4(tempPositions, lx, ly, lz + 1, lx + 1, ly, lz + 1,
                     lx + 1, ly, lz, lx, ly, lz);
-            GlassContactFaces.nudgeFluidFace(world, fluidPos, liftPos, tempPositions, 0, -1, 0);
+            GlassContactFaces.nudgeFluidFace(belowState, tempPositions, 0, -1, 0);
             if (isWater) {
                 float u0 = wx / tileSize, v0 = wz / tileSize;
                 float u1 = (wx + 1) / tileSize, v1 = (wz + 1) / tileSize;
@@ -777,7 +783,7 @@ public final class BlockQuadEmitter {
             }
 
             float fnx = dir.getStepX(), fny = 0, fnz = dir.getStepZ();
-            GlassContactFaces.nudgeFluidFace(world, fluidPos, liftPos, tempPositions, fnx, fny, fnz);
+            GlassContactFaces.nudgeFluidFace(sideState, tempPositions, fnx, fny, fnz);
             if (isWater) {
                 boolean xAxis = (dir == Direction.EAST || dir == Direction.WEST);
                 float sU0, sU1, sV0, sV1;

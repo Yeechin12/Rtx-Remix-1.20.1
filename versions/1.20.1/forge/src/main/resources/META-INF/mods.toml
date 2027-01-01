@@ -6,6 +6,7 @@ issueTrackerURL="https://github.com/Yeechin12/Rtx-Remix-1.20.1/issues"
 [[mods]]
 modId="rtx_remix_renderer"
 version="${file.jarVersion}"
+displayTest="IGNORE_ALL_VERSION"
 displayName="RTX Remix for Minecraft"
 authors="NVIDIA (original), PurrsianMilkman (1.20.1 Fabric port), Yeechin12 (Forge module)"
 description='''Renders Minecraft through NVIDIA RTX Remix path tracing.

@@ -7,7 +7,13 @@ package com.nvidia.rtxremix.minecraft.terrain;
 import com.nvidia.rtxremix.minecraft.asset.RemixInstance;
 import com.nvidia.rtxremix.minecraft.asset.RemixMesh;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.util.ArrayDeque;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.Set;
 import java.util.function.LongSupplier;
 
 /**
@@ -19,6 +25,9 @@ import java.util.function.LongSupplier;
  * preceding submitted frame.
  */
 public final class TerrainAssetRetirementQueue {
+
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(TerrainAssetRetirementQueue.class);
 
     private static final long MIB = 1024L * 1024L;
     private static final long RETIRE_TIME_BUDGET_NS = Math.max(250_000L,
@@ -38,16 +47,21 @@ public final class TerrainAssetRetirementQueue {
         private final RemixInstance instance;
         private final RemixMesh mesh;
         private final long estimatedBytes;
+        /** Whether this entry carries the mesh's byte accounting and queue slot. */
+        private final boolean meshCountedHere;
 
-        RetiredInstance(RemixInstance instance, RemixMesh mesh, long estimatedBytes) {
+        RetiredInstance(RemixInstance instance, RemixMesh mesh,
+                        long estimatedBytes, boolean meshCountedHere) {
             this.instance = instance;
             this.mesh = mesh;
             this.estimatedBytes = estimatedBytes;
+            this.meshCountedHere = meshCountedHere;
         }
 
         RemixInstance instance() { return instance; }
         RemixMesh mesh() { return mesh; }
         long estimatedBytes() { return estimatedBytes; }
+        boolean meshCountedHere() { return meshCountedHere; }
     }
 
     private static final class RetiredMesh {
@@ -68,10 +82,16 @@ public final class TerrainAssetRetirementQueue {
 
     private final ArrayDeque<RetiredInstance> retiredInstances = new ArrayDeque<>();
     private final ArrayDeque<RetiredMesh> retiredMeshes = new ArrayDeque<>();
+    /** Identity sets so retiring the same asset twice cannot double-count bytes. */
+    private final Set<RemixInstance> queuedInstances =
+            Collections.newSetFromMap(new IdentityHashMap<RemixInstance, Boolean>());
+    private final Set<RemixMesh> queuedMeshes =
+            Collections.newSetFromMap(new IdentityHashMap<RemixMesh, Boolean>());
     private final LongSupplier nanoTime;
     private final TerrainNativeCallStats nativeCalls;
     private long retirementFrame;
     private long retiredMeshBytes;
+    private long failedRetirements;
     private boolean retirementBackpressured;
     private boolean lastDrainBudgetHit;
 
@@ -86,7 +106,7 @@ public final class TerrainAssetRetirementQueue {
 
     /** Queues an unreferenced instance and its mesh for paced native retirement. */
     public void retire(RemixInstance instance) {
-        if (instance == null) return;
+        if (instance == null || queuedInstances.contains(instance)) return;
 
         RemixMesh mesh = instance.getMesh();
         if (instance.isDeleted()) {
@@ -94,16 +114,18 @@ public final class TerrainAssetRetirementQueue {
             return;
         }
 
-        long estimatedBytes = mesh != null && !mesh.isDeleted()
-                ? mesh.estimatedNativeBytes()
-                : 0;
-        retiredInstances.addLast(new RetiredInstance(instance, mesh, estimatedBytes));
+        boolean meshCountedHere = mesh != null && !mesh.isDeleted()
+                && queuedMeshes.add(mesh);
+        long estimatedBytes = meshCountedHere ? mesh.estimatedNativeBytes() : 0;
+        queuedInstances.add(instance);
+        retiredInstances.addLast(new RetiredInstance(
+                instance, mesh, estimatedBytes, meshCountedHere));
         retiredMeshBytes += estimatedBytes;
     }
 
     /** Queues an unreferenced mesh for paced native retirement. */
     public void retire(RemixMesh mesh) {
-        if (mesh == null || mesh.isDeleted()) return;
+        if (mesh == null || mesh.isDeleted() || !queuedMeshes.add(mesh)) return;
 
         long estimatedBytes = mesh.estimatedNativeBytes();
         retiredMeshes.addLast(new RetiredMesh(
@@ -129,10 +151,22 @@ public final class TerrainAssetRetirementQueue {
 
     /** Synchronously destroys all queued assets and resets queue state. */
     public void clear() {
-        drain(true, Long.MAX_VALUE);
-        retirementFrame = 0;
-        retiredMeshBytes = 0;
-        retirementBackpressured = false;
+        try {
+            drain(true, Long.MAX_VALUE);
+        } finally {
+            retiredInstances.clear();
+            retiredMeshes.clear();
+            queuedInstances.clear();
+            queuedMeshes.clear();
+            retirementFrame = 0;
+            retiredMeshBytes = 0;
+            retirementBackpressured = false;
+        }
+    }
+
+    /** Retirements dropped after a native destroy failure; see {@link #drain}. */
+    public long failedRetirements() {
+        return failedRetirements;
     }
 
     public int pendingRetirements() {
@@ -200,36 +234,68 @@ public final class TerrainAssetRetirementQueue {
             }
 
             if (retiredInstance != null && (!meshEligible || preferInstance)) {
+                // Remove the head before destroying: a failing destroy must
+                // not be retried every frame and block all later retirements.
+                retiredInstances.removeFirst();
                 RemixInstance instance = retiredInstance.instance();
-                if (!instance.isDeleted()) {
-                    instance.destroy();
-                    nativeCalls.instanceRemoved();
+                queuedInstances.remove(instance);
+                boolean instanceGone = instance.isDeleted();
+                if (!instanceGone) {
+                    try {
+                        instance.destroy();
+                        nativeCalls.instanceRemoved();
+                        instanceGone = true;
+                    } catch (RuntimeException failure) {
+                        noteRetirementFailure("instance", failure);
+                    }
                     destroyed++;
                 }
-                retiredInstances.removeFirst();
 
                 RemixMesh mesh = retiredInstance.mesh();
-                if (mesh != null && !mesh.isDeleted()) {
-                    retiredMeshes.addLast(new RetiredMesh(
-                            mesh, retirementFrame + 1, retiredInstance.estimatedBytes()));
-                } else {
-                    retiredMeshBytes = Math.max(0,
-                            retiredMeshBytes - retiredInstance.estimatedBytes());
+                if (retiredInstance.meshCountedHere()) {
+                    if (instanceGone && mesh != null && !mesh.isDeleted()) {
+                        retiredMeshes.addLast(new RetiredMesh(
+                                mesh, retirementFrame + 1,
+                                retiredInstance.estimatedBytes()));
+                    } else {
+                        // The instance may still reference its mesh in the
+                        // scene, so a failed instance removal drops the mesh
+                        // retirement too rather than destroying live geometry.
+                        // Both queue slots are released, so the owner may
+                        // retire them again.
+                        queuedMeshes.remove(mesh);
+                        retiredMeshBytes = Math.max(0,
+                                retiredMeshBytes - retiredInstance.estimatedBytes());
+                    }
                 }
                 preferInstance = false;
                 continue;
             }
 
+            retiredMeshes.removeFirst();
+            queuedMeshes.remove(retiredMesh.mesh());
             if (!retiredMesh.mesh().isDeleted()) {
-                retiredMesh.mesh().destroy();
-                nativeCalls.meshDestroyed();
+                try {
+                    retiredMesh.mesh().destroy();
+                    nativeCalls.meshDestroyed();
+                } catch (RuntimeException failure) {
+                    noteRetirementFailure("mesh", failure);
+                }
                 destroyed++;
                 destroyedBytes += retiredMesh.estimatedBytes();
             }
-            retiredMeshes.removeFirst();
             retiredMeshBytes = Math.max(0,
                     retiredMeshBytes - retiredMesh.estimatedBytes());
             preferInstance = true;
+        }
+    }
+
+    private void noteRetirementFailure(String kind, RuntimeException failure) {
+        failedRetirements++;
+        if (failedRetirements == 1 || failedRetirements % 100 == 0) {
+            LOGGER.warn("Terrain {} retirement failed ({} dropped so far); "
+                            + "the asset is dropped from the queue and may be re-retired",
+                    kind, failedRetirements, failure);
         }
     }
 }

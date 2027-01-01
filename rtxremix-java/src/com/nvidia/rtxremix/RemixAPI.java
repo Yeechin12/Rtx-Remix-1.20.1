@@ -8,6 +8,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
 import java.util.Map;
+import java.util.Objects;
 
 /**
  * Main RTX Remix API class providing access to Remix functionality.
@@ -35,7 +36,26 @@ public class RemixAPI {
      */
     private static final int CONFIG_VALUE_INITIAL_CAPACITY = 256;
 
-    private boolean initialized = false;
+    /** Upper bound for {@link #getConfigVariableResolved(String)} reallocations. */
+    private static final int CONFIG_VALUE_MAX_CAPACITY = 16 * 1024 * 1024;
+
+    /** Bytes per float[12] transform in bone / GPU-instancing extensions. */
+    private static final int TRANSFORM_BYTES = 12 * Float.BYTES;
+
+    /**
+     * Serializes load / bindBridge / shutdown. The native runtime is a
+     * process-wide singleton, so these transitions must not interleave even
+     * when several RemixAPI instances share it.
+     */
+    private static final Object LIFECYCLE_LOCK = new Object();
+
+    /** Live RemixAPI instances sharing the native singleton; guarded by {@link #LIFECYCLE_LOCK}. */
+    private static int liveInstanceCount = 0;
+
+    /** Canonical path of the bridge DLL already bound, or null; guarded by {@link #LIFECYCLE_LOCK}. */
+    private static String boundBridgePath = null;
+
+    private volatile boolean initialized = false;
     private static final float[] IDENTITY_TRANSFORM = {
             1f, 0f, 0f, 0f,
             0f, 1f, 0f, 0f,
@@ -45,7 +65,10 @@ public class RemixAPI {
     // Set true after the JNI bridge DLL is bound (System.load / loadLibrary
     // returned without throwing). Independent of initialize() success: tracy
     // zone calls only need bound JNI symbols, not a fully initialized d3d9
-    // runtime, so they remain safe to call as long as this is true.
+    // runtime, so they remain safe to call as long as this is true. Cleared
+    // only when the last live instance shuts the native runtime down (the
+    // bridge DLL itself stays loaded for the life of the process; what goes
+    // away is the runtime behind the tracy entry points).
     private static volatile boolean nativeLoaded = false;
 
     public static final int COPY_OUTPUT_FINAL_COLOR     = 0;
@@ -68,15 +91,26 @@ public class RemixAPI {
      * @throws RemixException if the DLL cannot be loaded or initialized
      */
     public static RemixAPI load(String dllPath) {
-        java.io.File dllFile = bindBridge(dllPath);
-        int result = RemixBridge.initialize(dllFile.getAbsolutePath());
-        if (result != ErrorCode.SUCCESS) {
-            throw new RemixException("Failed to initialize Remix library", result);
+        synchronized (LIFECYCLE_LOCK) {
+            java.io.File dllFile = bindBridge(dllPath);
+            if (liveInstanceCount == 0) {
+                int result = RemixBridge.initialize(dllFile.getAbsolutePath());
+                if (result != ErrorCode.SUCCESS) {
+                    throw new RemixException("Failed to initialize Remix library", result);
+                }
+            } else {
+                // The native runtime is a process singleton: re-initializing
+                // it under live instances would replace the vtable they are
+                // using. Share the running runtime instead.
+                System.err.println("RemixAPI.load: native runtime already initialized by "
+                        + liveInstanceCount + " live instance(s); sharing it instead of "
+                        + "re-initializing from " + dllFile.getAbsolutePath());
+            }
+            liveInstanceCount++;
+            RemixAPI api = new RemixAPI();
+            api.initialized = true;
+            return api;
         }
-
-        RemixAPI api = new RemixAPI();
-        api.initialized = true;
-        return api;
     }
 
     /**
@@ -174,32 +208,64 @@ public class RemixAPI {
     }
 
     private static java.io.File bindBridge(String dllPath) {
+        Objects.requireNonNull(dllPath, "dllPath");
         java.io.File dllFile = new java.io.File(dllPath);
-        if (!dllFile.exists()) {
-            throw new RemixException("Remix DLL not found: " + dllPath,
+        if (!dllFile.isFile()) {
+            throw new RemixException("Remix DLL not found (or not a file): " + dllPath,
                     ErrorCode.LOAD_LIBRARY_FAILURE);
         }
 
-        // Load our JNI bridge DLL from the same directory as d3d9.dll
-        String parentDir = dllFile.getParent();
-        if (parentDir != null) {
-            String bridgePath = parentDir + java.io.File.separator + "remixbridge.dll";
-            java.io.File bridgeFile = new java.io.File(bridgePath);
-            if (bridgeFile.exists()) {
-                System.load(bridgeFile.getAbsolutePath());
+        synchronized (LIFECYCLE_LOCK) {
+            // Load our JNI bridge DLL from the same directory as d3d9.dll
+            String parentDir = dllFile.getParent();
+            java.io.File bridgeFile = parentDir != null
+                    ? new java.io.File(parentDir, "remixbridge.dll")
+                    : null;
+            if (bridgeFile != null && bridgeFile.isFile()) {
+                String bridgePath = bridgeFile.getAbsolutePath();
+                if (bridgePath.equals(boundBridgePath)) {
+                    // Already bound from this exact path; System.load would
+                    // be a no-op, and repeating it only hides path changes.
+                    nativeLoaded = true;
+                    return dllFile;
+                }
+                if (boundBridgePath != null) {
+                    System.err.println("RemixAPI: bridge already bound from " + boundBridgePath
+                            + "; loading a second bridge from " + bridgePath
+                            + " will likely fail or shadow the first");
+                }
+                try {
+                    System.load(bridgePath);
+                } catch (UnsatisfiedLinkError e) {
+                    throw new RemixException("Failed to load Remix bridge " + bridgePath
+                            + ": " + e.getMessage(), ErrorCode.LOAD_LIBRARY_FAILURE);
+                }
+                boundBridgePath = bridgePath;
             } else {
-                // Try loading from java.library.path
-                System.loadLibrary("remixbridge");
+                // No bridge beside d3d9.dll: fall back to java.library.path.
+                // That can silently pick up a stale or mismatched bridge, so
+                // say so loudly instead of pretending the pairing is known.
+                System.err.println("RemixAPI: remixbridge.dll not found beside " + dllPath
+                        + "; falling back to System.loadLibrary(\"remixbridge\") via "
+                        + "java.library.path, which may load a stale or mismatched bridge");
+                if (boundBridgePath == null) {
+                    try {
+                        System.loadLibrary("remixbridge");
+                    } catch (UnsatisfiedLinkError e) {
+                        throw new RemixException("Failed to load Remix bridge via "
+                                + "java.library.path: " + e.getMessage(),
+                                ErrorCode.LOAD_LIBRARY_FAILURE);
+                    }
+                    boundBridgePath = "remixbridge (java.library.path)";
+                }
             }
-        } else {
-            System.loadLibrary("remixbridge");
+            // Bridge JNI symbols are now bound. Mark this so static probes
+            // (tracyBegin/tracyEnd/tracyThreadName) can short-circuit safely
+            // if a caller catches a downstream RemixException from initialize()
+            // and continues running without a fully initialized RemixAPI.
+            nativeLoaded = true;
+            return dllFile;
         }
-        // Bridge JNI symbols are now bound. Mark this so static probes
-        // (tracyBegin/tracyEnd/tracyThreadName) can short-circuit safely
-        // if a caller catches a downstream RemixException from initialize()
-        // and continues running without a fully initialized RemixAPI.
-        nativeLoaded = true;
-        return dllFile;
     }
 
     // ─── crash dumps ─────────────────────────────────────────────────────
@@ -221,6 +287,7 @@ public class RemixAPI {
 
     public void startup(StartupInfo info) {
         checkInitialized();
+        Objects.requireNonNull(info, "info");
         int result = RemixBridge.startup(
             info.hwnd,
                 info.disableSrgbConversionForOutput,
@@ -236,12 +303,27 @@ public class RemixAPI {
     }
 
     public void shutdown() {
-        if (!initialized) return;
-        markNativeRuntimeUnavailable();
-        try {
-            RemixBridge.shutdown();
-        } finally {
+        synchronized (LIFECYCLE_LOCK) {
+            if (!initialized) return;
             initialized = false;
+            if (liveInstanceCount > 0) {
+                liveInstanceCount--;
+            }
+            if (liveInstanceCount > 0) {
+                // Other instances still share the native singleton; shutting
+                // it down here would pull the runtime (and tracy) out from
+                // under them. The last instance out does the real shutdown.
+                System.err.println("RemixAPI.shutdown: " + liveInstanceCount
+                        + " instance(s) still live; deferring native shutdown");
+                return;
+            }
+            // Tracy entry points resolve into the runtime DLL, so stop
+            // offering them before the native shutdown unloads it.
+            nativeLoaded = false;
+            int result = RemixBridge.shutdown();
+            if (result != ErrorCode.SUCCESS) {
+                throw new RemixException("Shutdown failed", result);
+            }
         }
     }
 
@@ -337,12 +419,22 @@ public class RemixAPI {
     }
 
     private long allocMaterialPNext(MaterialInfo info) {
+        // Validate everything the callers and this method dereference before
+        // allocating any native node, so a bad field cannot leak a chain.
+        Objects.requireNonNull(info, "info");
+        requireVector(info.emissiveColorConstant, "info.emissiveColorConstant");
         if (info.opaqueExt != null) {
             MaterialInfoOpaqueEXT o = info.opaqueExt;
+            requireVector(o.albedoConstant, "opaqueExt.albedoConstant");
             long subsurfacePtr = 0;
             if (o.subsurfaceExt != null) {
                 MaterialInfoOpaqueSubsurfaceEXT s = o.subsurfaceExt;
-                subsurfacePtr = RemixBridge.allocOpaqueSubsurfaceExt(
+                requireVector(s.subsurfaceTransmittanceColor,
+                        "subsurfaceExt.subsurfaceTransmittanceColor");
+                requireVector(s.subsurfaceSingleScatteringAlbedo,
+                        "subsurfaceExt.subsurfaceSingleScatteringAlbedo");
+                requireVector(s.subsurfaceRadius, "subsurfaceExt.subsurfaceRadius");
+                subsurfacePtr = requireAlloc(RemixBridge.allocOpaqueSubsurfaceExt(
                         s.subsurfaceTransmittanceTexture,
                         s.subsurfaceThicknessTexture,
                         s.subsurfaceSingleScatteringAlbedoTexture,
@@ -357,28 +449,36 @@ public class RemixAPI {
                         s.subsurfaceDiffusionProfile != 0,
                         s.subsurfaceRadius.x, s.subsurfaceRadius.y, s.subsurfaceRadius.z,
                         s.subsurfaceRadiusScale, s.subsurfaceMaxSampleRadius,
-                        s.subsurfaceRadiusTexture, 0);
+                        s.subsurfaceRadiusTexture, 0), "opaque subsurface extension");
             }
-            return RemixBridge.allocOpaqueExt(
-                    o.roughnessTexture, o.metallicTexture, o.anisotropy,
-                    o.albedoConstant.x, o.albedoConstant.y, o.albedoConstant.z,
-                    o.opacityConstant, o.roughnessConstant, o.metallicConstant,
-                    o.thinFilmThickness_hasvalue != 0, o.thinFilmThickness_value,
-                    o.alphaIsThinFilmThickness != 0,
-                    o.heightTexture, o.displaceIn,
-                    o.useDrawCallAlphaState != 0,
-                    o.blendType_hasvalue != 0, o.blendType_value, o.invertedBlend != 0,
-                    o.alphaTestType, o.alphaReferenceValue, o.displaceOut,
-                    subsurfacePtr);
+            try {
+                return requireAlloc(RemixBridge.allocOpaqueExt(
+                        o.roughnessTexture, o.metallicTexture, o.anisotropy,
+                        o.albedoConstant.x, o.albedoConstant.y, o.albedoConstant.z,
+                        o.opacityConstant, o.roughnessConstant, o.metallicConstant,
+                        o.thinFilmThickness_hasvalue != 0, o.thinFilmThickness_value,
+                        o.alphaIsThinFilmThickness != 0,
+                        o.heightTexture, o.displaceIn,
+                        o.useDrawCallAlphaState != 0,
+                        o.blendType_hasvalue != 0, o.blendType_value, o.invertedBlend != 0,
+                        o.alphaTestType, o.alphaReferenceValue, o.displaceOut,
+                        subsurfacePtr), "opaque extension");
+            } catch (RuntimeException | Error e) {
+                // Roll back the already-allocated subsurface node; nothing
+                // else owns it yet.
+                if (subsurfacePtr != 0) RemixBridge.freeExt(subsurfacePtr);
+                throw e;
+            }
         } else if (info.translucentExt != null) {
             MaterialInfoTranslucentEXT t = info.translucentExt;
-            return RemixBridge.allocTranslucentExt(
+            requireVector(t.transmittanceColor, "translucentExt.transmittanceColor");
+            return requireAlloc(RemixBridge.allocTranslucentExt(
                     t.transmittanceTexture, t.refractiveIndex,
                     t.transmittanceColor.x, t.transmittanceColor.y,
                     t.transmittanceColor.z,
                     t.transmittanceMeasurementDistance,
                     t.thinWallThickness_hasvalue != 0, t.thinWallThickness_value,
-                    t.useDiffuseLayer != 0, 0);
+                    t.useDiffuseLayer != 0, 0), "translucent extension");
         }
         return 0;
     }
@@ -410,6 +510,11 @@ public class RemixAPI {
         if (output == null || !output.isDirect()) {
             throw new IllegalArgumentException("Water-normal output must be a direct ByteBuffer");
         }
+        if (output.isReadOnly()) {
+            // Native code writes into this buffer; a read-only direct buffer
+            // would fault or corrupt memory instead of failing cleanly.
+            throw new IllegalArgumentException("Water-normal output must not be read-only");
+        }
         int size = waterNormalsTextureSize();
         if (output.capacity() < size) {
             throw new IllegalArgumentException(
@@ -435,6 +540,14 @@ public class RemixAPI {
 
     public long createTextureFromMemory(TextureFromMemoryInfo info) {
         checkInitialized();
+        Objects.requireNonNull(info, "info");
+        if (info.width <= 0 || info.height <= 0) {
+            throw new IllegalArgumentException("Texture size must be positive, got "
+                    + info.width + "x" + info.height);
+        }
+        requireDirectBuffer(info.pixelData,
+                (long) info.width * info.height * textureBytesPerPixel(info.format),
+                "info.pixelData");
         long handle = RemixBridge.createTextureFromMemory(
                 info.hash, info.pixelData,
                 info.width, info.height, info.format, info.purpose);
@@ -445,8 +558,30 @@ public class RemixAPI {
         return handle;
     }
 
+    private static int textureBytesPerPixel(int format) {
+        switch (format) {
+            case TextureFormat.RGBA8_UNORM:
+            case TextureFormat.RGBA8_SRGB:
+            case TextureFormat.BGRA8_UNORM:
+            case TextureFormat.BGRA8_SRGB:
+            case TextureFormat.R32_SFLOAT:
+                return 4;
+            case TextureFormat.R8_UNORM:
+                return 1;
+            case TextureFormat.RG8_UNORM:
+                return 2;
+            case TextureFormat.RGBA16_SFLOAT:
+                return 8;
+            case TextureFormat.RGBA32_SFLOAT:
+                return 16;
+            default:
+                throw new IllegalArgumentException("Unknown texture format: " + format);
+        }
+    }
+
     public long createTextureFromFile(String filePath) {
         checkInitialized();
+        Objects.requireNonNull(filePath, "filePath");
         long handle = RemixBridge.createTextureFromFile(filePath);
         if (handle == 0) {
             throw new RemixException("CreateTextureFromFile failed for: " + filePath,
@@ -479,7 +614,12 @@ public class RemixAPI {
                 throw new RemixException("UpdateTextureFromMemory entry is missing patches",
                         ErrorCode.INVALID_ARGUMENTS);
             }
-            totalPatches += entry.patches.length;
+            try {
+                totalPatches = Math.addExact(totalPatches, entry.patches.length);
+            } catch (ArithmeticException e) {
+                throw new RemixException("UpdateTextureFromMemory patch count overflow",
+                        ErrorCode.INVALID_ARGUMENTS);
+            }
         }
         if (totalPatches == 0) {
             return;
@@ -504,6 +644,12 @@ public class RemixAPI {
                 TexturePatch patch = entry.patches[p];
                 if (patch == null || patch.pixelData == null) {
                     throw new RemixException("UpdateTextureFromMemory patch is missing pixel data",
+                            ErrorCode.INVALID_ARGUMENTS);
+                }
+                if (patch.width <= 0 || patch.height <= 0 || patch.dstX < 0 || patch.dstY < 0
+                        || !patch.pixelData.isDirect()) {
+                    throw new RemixException("UpdateTextureFromMemory patch has invalid "
+                            + "geometry or a non-direct pixel buffer",
                             ErrorCode.INVALID_ARGUMENTS);
                 }
                 dstXs[flat] = patch.dstX;
@@ -532,6 +678,7 @@ public class RemixAPI {
 
     public long createMesh(MeshInfo info) {
         checkInitialized();
+        Objects.requireNonNull(info, "info");
         int n = info.surfaces != null ? info.surfaces.length : 0;
         if (n == 0) {
             throw new RemixException("CreateMesh: no surfaces", ErrorCode.INVALID_ARGUMENTS);
@@ -550,6 +697,42 @@ public class RemixAPI {
 
         for (int i = 0; i < n; i++) {
             MeshInfoSurfaceTriangles s = info.surfaces[i];
+            if (s == null) {
+                throw new IllegalArgumentException("info.surfaces[" + i + "] must not be null");
+            }
+            if (s.vertexCount < 0 || s.indexCount < 0) {
+                throw new IllegalArgumentException("info.surfaces[" + i + "] counts must not be "
+                        + "negative, got vertexCount=" + s.vertexCount
+                        + " indexCount=" + s.indexCount);
+            }
+            if (s.vertexCount > 0) {
+                requireDirectBuffer(s.vertexBuffer,
+                        (long) s.vertexCount * HardcodedVertex.STRIDE,
+                        "info.surfaces[" + i + "].vertexBuffer");
+            }
+            if (s.indexCount > 0) {
+                requireDirectBuffer(s.indexBuffer,
+                        (long) s.indexCount * Integer.BYTES,
+                        "info.surfaces[" + i + "].indexBuffer");
+            }
+            if (s.skinning_hasvalue) {
+                if (s.skinning_bonesPerVertex <= 0
+                        || s.skinning_blendWeightsCount < 0
+                        || s.skinning_blendIndicesCount < 0) {
+                    throw new IllegalArgumentException("info.surfaces[" + i
+                            + "] skinning counts are invalid");
+                }
+                if (s.skinning_blendWeightsCount > 0) {
+                    requireDirectBuffer(s.skinning_blendWeights,
+                            (long) s.skinning_blendWeightsCount * Float.BYTES,
+                            "info.surfaces[" + i + "].skinning_blendWeights");
+                }
+                if (s.skinning_blendIndicesCount > 0) {
+                    requireDirectBuffer(s.skinning_blendIndices,
+                            (long) s.skinning_blendIndicesCount * Integer.BYTES,
+                            "info.surfaces[" + i + "].skinning_blendIndices");
+                }
+            }
             vbs[i] = s.vertexBuffer;
             vcs[i] = s.vertexCount;
             ibs[i] = s.indexBuffer;
@@ -584,15 +767,23 @@ public class RemixAPI {
 
     public void setupCamera(CameraInfo info) {
         checkInitialized();
+        Objects.requireNonNull(info, "info");
+        requireFloatArray(info.view, 16, "info.view");
+        requireFloatArray(info.projection, 16, "info.projection");
         long pNext = 0;
         if (info.parameterizedExt != null) {
             CameraInfoParameterizedEXT p = info.parameterizedExt;
-            pNext = RemixBridge.allocCameraParamExt(
+            requireVector(p.position, "parameterizedExt.position");
+            requireVector(p.forward, "parameterizedExt.forward");
+            requireVector(p.up, "parameterizedExt.up");
+            requireVector(p.right, "parameterizedExt.right");
+            pNext = requireAlloc(RemixBridge.allocCameraParamExt(
                     p.position.x, p.position.y, p.position.z,
                     p.forward.x, p.forward.y, p.forward.z,
                     p.up.x, p.up.y, p.up.z,
                     p.right.x, p.right.y, p.right.z,
-                    p.fovYInDegrees, p.aspect, p.nearPlane, p.farPlane, 0);
+                    p.fovYInDegrees, p.aspect, p.nearPlane, p.farPlane, 0),
+                    "camera parameterized extension");
         }
         try {
             int result = RemixBridge.setupCamera(info.type, info.view, info.projection, pNext);
@@ -626,6 +817,7 @@ public class RemixAPI {
     public void drawInstance(long meshHandle, float[] transform,
                              int categoryFlags, int doubleSided, long pNext) {
         checkInitialized();
+        requireFloatArray(transform, 12, "transform");
         int result = RemixBridge.drawInstance(meshHandle, transform,
                 categoryFlags, doubleSided, pNext);
         if (result != ErrorCode.SUCCESS) {
@@ -637,6 +829,7 @@ public class RemixAPI {
     public long sceneInstanceAdd(long meshHandle, float[] transform,
                                  int categoryFlags, int doubleSided, long pNext) {
         checkInitialized();
+        requireFloatArray(transform, 12, "transform");
         long handle = RemixBridge.sceneInstanceAdd(meshHandle, transform,
                 categoryFlags, doubleSided, pNext);
         if (handle == 0) {
@@ -650,6 +843,7 @@ public class RemixAPI {
                                     long meshHandle, float[] transform,
                                     int categoryFlags, int doubleSided, long pNext) {
         checkInitialized();
+        requireFloatArray(transform, 12, "transform");
         int result = RemixBridge.sceneInstanceUpdate(sceneInstanceHandle,
                 meshHandle, transform, categoryFlags, doubleSided, pNext);
         if (result != ErrorCode.SUCCESS) {
@@ -671,36 +865,58 @@ public class RemixAPI {
      * freeing the pNext extension chain automatically.
      */
     public void drawInstance(InstanceInfo info) {
-        long bonePNext = 0;
-        long gpuPNext = 0;
-        long blendPNext = 0;
-        long pNext = 0;
-        try {
-            if (info.boneTransformsExt != null
-                    && info.boneTransformsExt.transformData != null) {
-                bonePNext = RemixBridge.allocBoneTransformsExt(
-                        info.boneTransformsExt.transformData,
-                        info.boneTransformsExt.count, pNext);
-                pNext = bonePNext;
+        // Validate everything before allocating, so a bad field cannot leak
+        // a partially built chain.
+        Objects.requireNonNull(info, "info");
+        if (info.transform == null) {
+            throw new IllegalArgumentException("info.transform must not be null");
+        }
+        requireFloatArray(info.transform.matrix, 12, "info.transform.matrix");
+        if (info.boneTransformsExt != null) {
+            if (info.boneTransformsExt.count > InstanceInfoBoneTransformsEXT.MAX_BONES) {
+                throw new IllegalArgumentException("boneTransformsExt.count "
+                        + info.boneTransformsExt.count + " exceeds MAX_BONES "
+                        + InstanceInfoBoneTransformsEXT.MAX_BONES);
             }
-            if (info.gpuInstancingExt != null
-                    && info.gpuInstancingExt.transformData != null
-                    && info.gpuInstancingExt.count > 0) {
-                gpuPNext = RemixBridge.allocGpuInstancingExt(
+            requireTransformBuffer(info.boneTransformsExt.transformData,
+                    info.boneTransformsExt.count, "boneTransformsExt.transformData");
+        }
+        if (info.gpuInstancingExt != null) {
+            requireTransformBuffer(info.gpuInstancingExt.transformData,
+                    info.gpuInstancingExt.count, "gpuInstancingExt.transformData");
+        }
+
+        // Chain is blend -> gpu -> bone; pNext always holds the current head.
+        // freeExt releases the whole chain, so it is called exactly once, on
+        // the head -- freeing each node would double-free the rest.
+        long pNext = 0;
+        long blendPNext = 0;
+        try {
+            if (info.boneTransformsExt != null) {
+                pNext = requireAlloc(RemixBridge.allocBoneTransformsExt(
+                        info.boneTransformsExt.transformData,
+                        info.boneTransformsExt.count, pNext), "bone transforms extension");
+            }
+            if (info.gpuInstancingExt != null) {
+                pNext = requireAlloc(RemixBridge.allocGpuInstancingExt(
                         info.gpuInstancingExt.transformData,
-                        info.gpuInstancingExt.count, pNext);
-                pNext = gpuPNext;
+                        info.gpuInstancingExt.count, pNext), "GPU instancing extension");
             }
             if (info.blendExt != null) {
-                blendPNext = info.blendExt.allocNative(pNext);
+                blendPNext = requireAlloc(info.blendExt.allocNative(pNext),
+                        "blend extension");
                 pNext = blendPNext;
             }
             drawInstance(info.mesh, info.transform.matrix,
                     info.categoryFlags, info.doubleSided, pNext);
         } finally {
-            if (blendPNext != 0) RemixBridge.freeExt(blendPNext);
-            if (gpuPNext != 0) RemixBridge.freeExt(gpuPNext);
-            if (bonePNext != 0) RemixBridge.freeExt(bonePNext);
+            if (info.blendExt != null && blendPNext != 0) {
+                // The chain free below releases this node; drop the blend
+                // object's cached pointer if it points at it, so a later
+                // freeNative() cannot double-free.
+                info.blendExt.forgetNative(blendPNext);
+            }
+            if (pNext != 0) RemixBridge.freeExt(pNext);
         }
     }
 
@@ -715,12 +931,18 @@ public class RemixAPI {
                               int doubleSided, long pNext) {
         if (instanceCount <= 0) return;
         checkInitialized();
+        requireTransformBuffer(transforms, instanceCount, "transforms");
 
-        long gpuPNext = RemixBridge.allocGpuInstancingExt(transforms, instanceCount, pNext);
+        long gpuPNext = requireAlloc(
+                RemixBridge.allocGpuInstancingExt(transforms, instanceCount, pNext),
+                "GPU instancing extension");
         try {
             drawInstance(meshHandle, IDENTITY_TRANSFORM, categoryFlags, doubleSided, gpuPNext);
         } finally {
-            RemixBridge.freeExt(gpuPNext);
+            // Free only the GPU node allocated here. freeExt would follow
+            // pNext and also release the caller's chain, which the caller
+            // still owns and may reuse.
+            RemixBridge.freeExtNode(gpuPNext);
         }
     }
 
@@ -728,6 +950,8 @@ public class RemixAPI {
 
     public long createLight(LightInfo info) {
         checkInitialized();
+        Objects.requireNonNull(info, "info");
+        requireVector(info.radiance, "info.radiance");
         long pNext = allocLightPNext(info);
         try {
             long handle = RemixBridge.createLight(info.hash,
@@ -744,20 +968,28 @@ public class RemixAPI {
     private long allocLightPNext(LightInfo info) {
         if (info.sphereExt != null) {
             LightInfoSphereEXT s = info.sphereExt;
-            return RemixBridge.allocSphereExt(
+            requireVector(s.position, "sphereExt.position");
+            requireVector(s.shaping_direction, "sphereExt.shaping_direction");
+            return requireAlloc(RemixBridge.allocSphereExt(
                     s.position.x, s.position.y, s.position.z, s.radius,
                     s.shaping_hasvalue,
                     s.shaping_direction.x, s.shaping_direction.y, s.shaping_direction.z,
                     s.shaping_coneAngleDegrees, s.shaping_coneSoftness, s.shaping_focusExponent,
-                    s.volumetricRadianceScale, 0);
+                    s.volumetricRadianceScale, 0), "sphere light extension");
         } else if (info.distantExt != null) {
             LightInfoDistantEXT d = info.distantExt;
-            return RemixBridge.allocDistantExt(
+            requireVector(d.direction, "distantExt.direction");
+            return requireAlloc(RemixBridge.allocDistantExt(
                     d.direction.x, d.direction.y, d.direction.z,
-                    d.angularDiameterDegrees, d.volumetricRadianceScale, 0);
+                    d.angularDiameterDegrees, d.volumetricRadianceScale, 0), "distant light extension");
         } else if (info.rectExt != null) {
             LightInfoRectEXT r = info.rectExt;
-            return RemixBridge.allocRectExt(
+            requireVector(r.position, "rectExt.position");
+            requireVector(r.xAxis, "rectExt.xAxis");
+            requireVector(r.yAxis, "rectExt.yAxis");
+            requireVector(r.direction, "rectExt.direction");
+            requireVector(r.shaping_direction, "rectExt.shaping_direction");
+            return requireAlloc(RemixBridge.allocRectExt(
                     r.position.x, r.position.y, r.position.z,
                     r.xAxis.x, r.xAxis.y, r.xAxis.z, r.xSize,
                     r.yAxis.x, r.yAxis.y, r.yAxis.z, r.ySize,
@@ -766,10 +998,15 @@ public class RemixAPI {
                     r.shaping_direction.x, r.shaping_direction.y, r.shaping_direction.z,
                     r.shaping_coneAngleDegrees, r.shaping_coneSoftness,
                     r.shaping_focusExponent,
-                    r.volumetricRadianceScale, 0);
+                    r.volumetricRadianceScale, 0), "rect light extension");
         } else if (info.diskExt != null) {
             LightInfoDiskEXT d = info.diskExt;
-            return RemixBridge.allocDiskExt(
+            requireVector(d.position, "diskExt.position");
+            requireVector(d.xAxis, "diskExt.xAxis");
+            requireVector(d.yAxis, "diskExt.yAxis");
+            requireVector(d.direction, "diskExt.direction");
+            requireVector(d.shaping_direction, "diskExt.shaping_direction");
+            return requireAlloc(RemixBridge.allocDiskExt(
                     d.position.x, d.position.y, d.position.z,
                     d.xAxis.x, d.xAxis.y, d.xAxis.z, d.xRadius,
                     d.yAxis.x, d.yAxis.y, d.yAxis.z, d.yRadius,
@@ -778,19 +1015,23 @@ public class RemixAPI {
                     d.shaping_direction.x, d.shaping_direction.y, d.shaping_direction.z,
                     d.shaping_coneAngleDegrees, d.shaping_coneSoftness,
                     d.shaping_focusExponent,
-                    d.volumetricRadianceScale, 0);
+                    d.volumetricRadianceScale, 0), "disk light extension");
         } else if (info.cylinderExt != null) {
             LightInfoCylinderEXT c = info.cylinderExt;
-            return RemixBridge.allocCylinderExt(
+            requireVector(c.position, "cylinderExt.position");
+            requireVector(c.axis, "cylinderExt.axis");
+            return requireAlloc(RemixBridge.allocCylinderExt(
                     c.position.x, c.position.y, c.position.z,
                     c.radius,
                     c.axis.x, c.axis.y, c.axis.z,
                     c.axisLength,
-                    c.volumetricRadianceScale, 0);
+                    c.volumetricRadianceScale, 0), "cylinder light extension");
         } else if (info.domeExt != null) {
             LightInfoDomeEXT d = info.domeExt;
-            return RemixBridge.allocDomeExt(
-                    d.transform, d.colorTexture, d.opacity, d.blendType, 0);
+            requireFloatArray(d.transform, 12, "domeExt.transform");
+            return requireAlloc(RemixBridge.allocDomeExt(
+                    d.transform, d.colorTexture, d.opacity, d.blendType, 0),
+                    "dome light extension");
         }
         return 0;
     }
@@ -815,6 +1056,8 @@ public class RemixAPI {
 
     public void setConfigVariable(String key, String value) {
         checkInitialized();
+        Objects.requireNonNull(key, "key");
+        Objects.requireNonNull(value, "value");
         int result = RemixBridge.setConfigVariable(key, value);
         if (result != ErrorCode.SUCCESS) {
             throw new RemixException("SetConfigVariable failed", result);
@@ -848,9 +1091,16 @@ public class RemixAPI {
         byte[] value = new byte[CONFIG_VALUE_INITIAL_CAPACITY];
         int size = getConfigVariableResolved(key, value);
         while (size > value.length) {
+            if (size > CONFIG_VALUE_MAX_CAPACITY) {
+                throw new RemixException("GetConfigVariableResolved value for " + key
+                        + " exceeds " + CONFIG_VALUE_MAX_CAPACITY + " bytes",
+                        ErrorCode.GENERAL_FAILURE);
+            }
             value = new byte[size];
             size = getConfigVariableResolved(key, value);
         }
+        // size includes the NUL terminator, so a valid read is at least 1;
+        // the buffer overload rejects size <= 0 before it can reach here.
         return new String(value, 0, size - 1, StandardCharsets.UTF_8);
     }
 
@@ -866,9 +1116,16 @@ public class RemixAPI {
      */
     public int getConfigVariableResolved(String key, byte[] buffer) {
         checkInitialized();
+        Objects.requireNonNull(key, "key");
         int size = RemixBridge.getConfigVariableResolved(key, buffer);
         if (size < 0) {
             throw new RemixException("GetConfigVariableResolved failed for " + key, -size);
+        }
+        if (size == 0) {
+            // A resolved value always carries its NUL terminator, so 0 is a
+            // bridge protocol violation, not an empty value.
+            throw new RemixException("GetConfigVariableResolved returned size 0 for " + key,
+                    ErrorCode.GENERAL_FAILURE);
         }
         return size;
     }
@@ -897,6 +1154,10 @@ public class RemixAPI {
      */
     public long acquireConfigLayer(String path, float priority, float blendThreshold) {
         checkInitialized();
+        Objects.requireNonNull(path, "path");
+        if (!Float.isFinite(priority) || !Float.isFinite(blendThreshold)) {
+            throw new IllegalArgumentException("priority and blendThreshold must be finite");
+        }
         long handle = RemixBridge.acquireConfigLayer(path, priority, blendThreshold);
         if (handle == 0) {
             throw new RemixException("AcquireConfigLayer failed", ErrorCode.GENERAL_FAILURE);
@@ -914,6 +1175,9 @@ public class RemixAPI {
      */
     public void setConfigLayerBlending(long handle, float strength, float blendThreshold) {
         checkInitialized();
+        if (!Float.isFinite(strength) || !Float.isFinite(blendThreshold)) {
+            throw new IllegalArgumentException("strength and blendThreshold must be finite");
+        }
         int result = RemixBridge.setConfigLayerBlending(handle, strength, blendThreshold);
         if (result != ErrorCode.SUCCESS) {
             throw new RemixException("SetConfigLayerBlending failed", result);
@@ -1004,15 +1268,55 @@ public class RemixAPI {
         }
     }
 
+    // ─── argument validation ─────────────────────────────────────────────
+    // The JNI layer trusts counts, array lengths, and buffer capacities;
+    // reject bad values here so they never reach native code as huge
+    // unsigned sizes or out-of-bounds reads. These checks run before any
+    // native extension is allocated, so a rejected call leaks nothing.
+
+    private static void requireFloatArray(float[] array, int minLength, String name) {
+        if (array == null || array.length < minLength) {
+            throw new IllegalArgumentException(name + " must be a float[" + minLength
+                    + "] or longer, got " + (array == null ? "null" : "float[" + array.length + "]"));
+        }
+    }
+
+    private static void requireVector(Float3D vector, String name) {
+        if (vector == null) {
+            throw new IllegalArgumentException(name + " must not be null");
+        }
+    }
+
+    private static void requireDirectBuffer(ByteBuffer buffer, long minBytes, String name) {
+        if (buffer == null || !buffer.isDirect()) {
+            throw new IllegalArgumentException(name + " must be a direct ByteBuffer");
+        }
+        if (buffer.capacity() < minBytes) {
+            throw new IllegalArgumentException(name + " capacity " + buffer.capacity()
+                    + " is less than the " + minBytes + " bytes its count requires");
+        }
+    }
+
+    /** Validates a bone / GPU-instancing transform buffer against its count. */
+    private static void requireTransformBuffer(ByteBuffer buffer, int count, String name) {
+        if (count <= 0) {
+            throw new IllegalArgumentException(name + " count must be positive, got " + count);
+        }
+        requireDirectBuffer(buffer, (long) count * TRANSFORM_BYTES, name);
+    }
+
+    private static long requireAlloc(long ptr, String what) {
+        if (ptr == 0) {
+            throw new RemixException("Failed to allocate " + what, ErrorCode.GENERAL_FAILURE);
+        }
+        return ptr;
+    }
+
     public boolean isInitialized() {
         return initialized;
     }
 
     // ─── Tracy profiling ─────────────────────────────────────────────────
-
-    static void markNativeRuntimeUnavailable() {
-        nativeLoaded = false;
-    }
 
     public static long tracyBegin(String name) {
         if (!nativeLoaded) {

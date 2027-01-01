@@ -454,8 +454,22 @@ public final class RemixBridge {
             float fovY, float aspect, float nearPlane, float farPlane,
             long chainNext);
 
-    /** Frees a C-heap extension struct. Safe to call with 0. */
+    /**
+     * Frees a C-heap extension struct <em>and every struct chained after it
+     * through {@code pNext}</em>, including the copied transform arrays of
+     * bone / GPU-instancing nodes. Call it once on the chain head; freeing
+     * individual nodes of the same chain afterwards is a double-free. Safe
+     * to call with 0.
+     */
     public static native void freeExt(long extPtr);
+
+    /**
+     * Frees a single C-heap extension struct (and its copied transform array
+     * for bone / GPU-instancing nodes) <em>without</em> following
+     * {@code pNext}. Use when the rest of the chain belongs to the caller,
+     * as in {@code RemixAPI.drawInstanced}. Safe to call with 0.
+     */
+    public static native void freeExtNode(long extPtr);
 
     // ─── Tracy profiling ─────────────────────────────────────────────────
 

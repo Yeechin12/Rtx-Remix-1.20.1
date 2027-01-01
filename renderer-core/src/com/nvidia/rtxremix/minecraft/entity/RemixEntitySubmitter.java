@@ -750,10 +750,18 @@ public class RemixEntitySubmitter {
         }
 
         void destroy() {
+            RuntimeException failure = null;
             for (RemixTexture texture : ownedTextures) {
-                if (texture != null && !texture.isDeleted()) texture.destroy();
+                try {
+                    if (texture != null && !texture.isDeleted()) texture.destroy();
+                } catch (RuntimeException exception) {
+                    failure = accumulate(failure, exception);
+                }
             }
             ownedTextures.clear();
+            if (failure != null) {
+                throw failure;
+            }
         }
     }
 
@@ -873,10 +881,39 @@ public class RemixEntitySubmitter {
     }
 
     private static void destroyMeshes(List<RemixMesh> meshes) {
+        RuntimeException failure = null;
         for (RemixMesh mesh : meshes) {
-            if (!mesh.isDeletedFast()) mesh.destroy();
+            try {
+                if (!mesh.isDeletedFast()) mesh.destroy();
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            }
         }
         meshes.clear();
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static RuntimeException accumulate(
+            RuntimeException failure, RuntimeException exception) {
+        if (exception == null) {
+            return failure;
+        }
+        if (failure == null) {
+            return exception;
+        }
+        failure.addSuppressed(exception);
+        return failure;
+    }
+
+    private static RuntimeException runStep(RuntimeException failure, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException exception) {
+            return accumulate(failure, exception);
+        }
+        return failure;
     }
 
     private static void destroyRetainedPart(RetainedEntityPart part) {
@@ -898,22 +935,39 @@ public class RemixEntitySubmitter {
 
     private static void destroyBeaconLensAssets(
             BlockTextureManager textures, BeaconLensAssets assets) {
-        if (!assets.mesh.isDeletedFast()) {
-            assets.mesh.destroy();
-        }
-        if (textures != null) {
-            textures.destroyEmissionScaledAtlasMaterial(assets.material);
-        } else if (!assets.material.isDeleted()) {
-            assets.material.destroy();
+        RuntimeException failure = null;
+        failure = runStep(failure, () -> {
+            if (!assets.mesh.isDeletedFast()) {
+                assets.mesh.destroy();
+            }
+        });
+        failure = runStep(failure, () -> {
+            if (textures != null) {
+                textures.destroyEmissionScaledAtlasMaterial(assets.material);
+            } else if (!assets.material.isDeleted()) {
+                assets.material.destroy();
+            }
+        });
+        if (failure != null) {
+            throw failure;
         }
     }
 
     private void clearBeaconLensAssets() {
         BlockTextureManager textures = BlockTextureManager.get();
-        for (BeaconLensAssets assets : beaconLensAssets.values()) {
-            destroyBeaconLensAssets(textures, assets);
+        RuntimeException failure = null;
+        for (BeaconLensAssets assets
+                : new ArrayList<>(beaconLensAssets.values())) {
+            try {
+                destroyBeaconLensAssets(textures, assets);
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            }
         }
         beaconLensAssets.clear();
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     // --- per-entity submission ---
@@ -2964,26 +3018,44 @@ public class RemixEntitySubmitter {
 
     /** Invalidates all resource-derived assets while retaining downloaded skin pixels. */
     public void reloadMaterials() {
-        retainedEntityParts.clear(RemixEntitySubmitter::destroyRetainedPart);
+        RuntimeException failure = null;
+        // The registry removes each part before retiring it, so the retire
+        // callback itself must absorb failures or the rest never retire.
+        RuntimeException[] retireFailure = new RuntimeException[1];
+        failure = runStep(failure, () -> retainedEntityParts.clear(part -> {
+            try {
+                destroyRetainedPart(part);
+            } catch (RuntimeException exception) {
+                retireFailure[0] = accumulate(retireFailure[0], exception);
+            }
+        }));
+        failure = accumulate(failure, retireFailure[0]);
         frameOpen = false;
-        clearBeaconLensAssets();
+        failure = runStep(failure, this::clearBeaconLensAssets);
 
-        for (PooledMesh pooled : rigidMeshPool.values()) {
-            if (!pooled.mesh.isDeletedFast()) pooled.mesh.destroy();
+        for (PooledMesh pooled : new ArrayList<>(rigidMeshPool.values())) {
+            failure = runStep(failure, () -> {
+                if (!pooled.mesh.isDeletedFast()) pooled.mesh.destroy();
+            });
         }
         rigidMeshPool.clear();
-        destroyMeshes(previousTransientMeshes);
-        destroyMeshes(transientMeshes);
+        failure = runStep(failure, () -> destroyMeshes(previousTransientMeshes));
+        failure = runStep(failure, () -> destroyMeshes(transientMeshes));
 
-        for (Map.Entry<EntityMaterialKey, RemixMaterial> e : materialCache.entrySet()) {
+        for (Map.Entry<EntityMaterialKey, RemixMaterial> e
+                : new ArrayList<>(materialCache.entrySet())) {
             if (!isBorrowedAtlasMaterial(e.getKey().textureId())) {
                 RemixMaterial mat = e.getValue();
-                if (!mat.isDeleted()) mat.destroy();
+                failure = runStep(failure, () -> {
+                    if (!mat.isDeleted()) mat.destroy();
+                });
             }
         }
         materialCache.clear();
 
-        for (EntityTextureSet textures : textureSets.values()) textures.destroy();
+        for (EntityTextureSet textures : new ArrayList<>(textureSets.values())) {
+            failure = runStep(failure, textures::destroy);
+        }
         textureSets.clear();
         dynamicTextureSizes.clear();
         dynamicTextureVersions.clear();
@@ -2991,18 +3063,28 @@ public class RemixEntitySubmitter {
         resourceMissing.clear();
         missingMaterialSince.clear();
         warnedMissingMaterials.clear();
-        textureSource.invalidateResources();
+        failure = runStep(failure, textureSource::invalidateResources);
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     public void clear() {
-        reloadMaterials();
-        textureSource.clear();
+        RuntimeException failure = null;
+        failure = runStep(failure, this::reloadMaterials);
+        failure = runStep(failure, textureSource::clear);
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     public void close() {
-        clear();
-        if (activeSubmitter == this) {
-            activeSubmitter = null;
+        try {
+            clear();
+        } finally {
+            if (activeSubmitter == this) {
+                activeSubmitter = null;
+            }
         }
     }
 }

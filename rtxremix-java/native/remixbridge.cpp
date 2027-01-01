@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <ctime>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <vector>
@@ -291,6 +292,7 @@ static void writeCrashFiles(EXCEPTION_POINTERS* ep) {
 // JVM's own VEH for safepoint polls, implicit null checks, and stack
 // overflow detection) could handle the exception. This is a genuine crash.
 static LPTOP_LEVEL_EXCEPTION_FILTER g_prevFilter = nullptr;
+static bool g_crashHandlerInstalled = false;
 
 static LONG WINAPI crashExceptionFilter(EXCEPTION_POINTERS* ep) {
     writeCrashFiles(ep);
@@ -301,7 +303,10 @@ static LONG WINAPI crashExceptionFilter(EXCEPTION_POINTERS* ep) {
 }
 
 static void installCrashHandler() {
+    if (g_crashHandlerInstalled)
+        return;
     g_prevFilter = SetUnhandledExceptionFilter(crashExceptionFilter);
+    g_crashHandlerInstalled = true;
 }
 
 // The runtime starts Crashpad in CreateD3D9, after installCrashHandler, and
@@ -309,10 +314,13 @@ static void installCrashHandler() {
 // while this one is still installed, so Crashpad keeps catching faults in the
 // guarded Shutdown and after it.
 static void uninstallCrashHandler() {
+    if (!g_crashHandlerInstalled)
+        return;
     LPTOP_LEVEL_EXCEPTION_FILTER current = SetUnhandledExceptionFilter(g_prevFilter);
     if (current != crashExceptionFilter)
         SetUnhandledExceptionFilter(current);
     g_prevFilter = nullptr;
+    g_crashHandlerInstalled = false;
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -427,6 +435,27 @@ static LONG remixFaultFilter(EXCEPTION_POINTERS* ep) {
 // itself, so a fault in the bridge's own marshalling is not reported as one in
 // the runtime. The filter never returns EXCEPTION_EXECUTE_HANDLER, so the
 // __except block is unreachable.
+#if !defined(_MSC_VER)
+// Without MSVC SEH there is no __try frame to forward a fatal runtime fault
+// to the top-level filter, so such faults go to HotSpot's hs_err path and
+// neither Crashpad nor crashExceptionFilter sees them. Say so once instead
+// of silently running degraded. (A vectored handler is not an equivalent:
+// it runs first-chance, before the runtime's own handlers decline, so it
+// would report faults the runtime was about to handle, C++ exceptions
+// included.)
+static void logSehGuardDegradedOnce() {
+    static volatile LONG logged = 0;
+    if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
+        fprintf(stderr,
+            "[remixbridge] WARNING: built without MSVC SEH; Remix fault "
+            "forwarding to the crash reporter is disabled in this build. "
+            "Fatal runtime faults will be reported by HotSpot (hs_err) "
+            "instead of Crashpad.\n");
+        fflush(stderr);
+    }
+}
+#endif
+
 template <typename Call>
 static auto remixCall(Call&& call) -> decltype(call()) {
 #if defined(_MSC_VER)
@@ -436,6 +465,7 @@ static auto remixCall(Call&& call) -> decltype(call()) {
     }
     return decltype(call())();
 #else
+    logSehGuardDegradedOnce();
     return call();
 #endif
 }
@@ -508,11 +538,107 @@ static HMODULE          g_remixDll   = nullptr;
 static remixapi_Interface g_remix    = {};
 static bool             g_inited     = false;
 
+// Serializes initializeRuntime against shutdown (and against itself), so a
+// second initialize cannot overwrite g_remix or reinstall the crash handler
+// over itself, and shutdown cannot free the DLL under a concurrent
+// initialize. It does not cover draw/create calls already in flight on other
+// threads while shutdown runs; those still race FreeLibrary and remain the
+// caller's responsibility to quiesce first.
+static std::mutex       g_lifecycleMutex;
+
+// DLL search state initializeRuntime changes for the runtime's lifetime: the
+// AddDllDirectory cookie and the SetDllDirectory value it replaced. Both are
+// restored on shutdown and on every initialize failure path, so loading the
+// runtime does not permanently rewrite the process DLL search path.
+static DLL_DIRECTORY_COOKIE g_dllDirCookie = nullptr;
+static std::wstring     g_savedDllDirectory;
+static bool             g_hasSavedDllDirectory = false;
+static bool             g_dllDirectoryChanged = false;
+
+// Caller must hold g_lifecycleMutex.
+static void restoreDllDirectoryStateLocked() {
+    if (g_dllDirCookie) {
+        RemoveDllDirectory(g_dllDirCookie);
+        g_dllDirCookie = nullptr;
+    }
+    if (g_dllDirectoryChanged) {
+        // No saved value means none was set before us; nullptr restores the
+        // default search order. (A previous empty-string value, which
+        // removes the working directory from the search, reads back as no
+        // value and is not distinguishable here.)
+        SetDllDirectoryW(g_hasSavedDllDirectory ? g_savedDllDirectory.c_str()
+                                                : nullptr);
+        g_dllDirectoryChanged = false;
+    }
+    g_savedDllDirectory.clear();
+    g_hasSavedDllDirectory = false;
+}
+
+// Caller must hold g_lifecycleMutex. Frees the runtime DLL and returns every
+// piece of global state to its pre-initialize value.
+static void clearRuntimeStateLocked() {
+    if (g_remixDll) {
+        FreeLibrary(g_remixDll);
+        g_remixDll = nullptr;
+    }
+    memset(&g_remix, 0, sizeof(g_remix));
+    g_inited = false;
+    restoreDllDirectoryStateLocked();
+}
+
+// JNI argument rejection is reported through the existing error-code/0
+// returns; log the first one so a caller bug is visible without spamming
+// stderr from a per-frame entry point.
+static void logInvalidArgumentOnce(const char* where) {
+    static volatile LONG logged = 0;
+    if (InterlockedCompareExchange(&logged, 1, 0) == 0) {
+        fprintf(stderr,
+            "[remixbridge] invalid JNI argument rejected at %s; "
+            "further rejections are not logged.\n", where);
+        fflush(stderr);
+    }
+}
+
+// Validates a direct ByteBuffer holds at least requiredBytes. A null or
+// non-direct buffer is accepted only when nothing will be read from it.
+static bool checkedDirectBuffer(JNIEnv* env, jobject buffer,
+                                uint64_t requiredBytes,
+                                const void** outAddress) {
+    *outAddress = nullptr;
+    if (!buffer)
+        return requiredBytes == 0;
+    const void* address = env->GetDirectBufferAddress(buffer);
+    const jlong capacity = env->GetDirectBufferCapacity(buffer);
+    if (requiredBytes > 0 &&
+        (!address || capacity < 0 || (uint64_t)capacity < requiredBytes))
+        return false;
+    *outAddress = address;
+    return true;
+}
+
+static bool arrayLengthAtLeast(JNIEnv* env, jarray array, jint needed) {
+    return array != nullptr && env->GetArrayLength(array) >= needed;
+}
+
+// Copies exactly count floats out of a Java float array, rejecting a null or
+// too-short array instead of reading past its end.
+static bool copyFloatArray(JNIEnv* env, jfloatArray array, jint count,
+                           float* dst) {
+    if (!arrayLengthAtLeast(env, array, count))
+        return false;
+    jfloat* src = (jfloat*)env->GetPrimitiveArrayCritical(array, nullptr);
+    if (!src)
+        return false; // OutOfMemoryError pending; caller must not call JNI
+    memcpy(dst, src, (size_t)count * sizeof(float));
+    env->ReleasePrimitiveArrayCritical(array, src, JNI_ABORT);
+    return true;
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // Helpers
 // ════════════════════════════════════════════════════════════════════════════
 
-static void fillSurface(JNIEnv* env, remixapi_MeshInfoSurfaceTriangles& surf,
+static bool fillSurface(JNIEnv* env, remixapi_MeshInfoSurfaceTriangles& surf,
                          jobject vertBuf, jint vertCount,
                          jobject idxBuf, jint idxCount,
                          jlong material,
@@ -523,31 +649,47 @@ static void fillSurface(JNIEnv* env, remixapi_MeshInfoSurfaceTriangles& surf,
 {
     memset(&surf, 0, sizeof(surf));
 
-    if (vertBuf) {
-        surf.vertices_values = (const remixapi_HardcodedVertex*)
-            env->GetDirectBufferAddress(vertBuf);
-    }
+    if (vertCount < 0 || idxCount < 0 || bonesPerVertex < 0)
+        return false;
+
+    const void* vertices = nullptr;
+    if (!checkedDirectBuffer(env, vertBuf,
+            (uint64_t)(uint32_t)vertCount * sizeof(remixapi_HardcodedVertex),
+            &vertices))
+        return false;
+    surf.vertices_values = (const remixapi_HardcodedVertex*)vertices;
     surf.vertices_count = (uint64_t)vertCount;
 
-    if (idxBuf) {
-        surf.indices_values = (const uint32_t*)
-            env->GetDirectBufferAddress(idxBuf);
-    }
+    const void* indices = nullptr;
+    if (!checkedDirectBuffer(env, idxBuf,
+            (uint64_t)(uint32_t)idxCount * sizeof(uint32_t), &indices))
+        return false;
+    surf.indices_values = (const uint32_t*)indices;
     surf.indices_count = (uint64_t)idxCount;
 
     surf.material = (remixapi_MaterialHandle)(uintptr_t)material;
     surf.flags = (remixapi_MeshInfoSurfaceTrianglesFlags)flags;
 
     if (bonesPerVertex > 0 && blendWeightBuf && blendIndexBuf) {
+        if (blendWeightCount < 0 || blendIndexCount < 0)
+            return false;
+        const void* blendWeights = nullptr;
+        const void* blendIndices = nullptr;
+        if (!checkedDirectBuffer(env, blendWeightBuf,
+                (uint64_t)(uint32_t)blendWeightCount * sizeof(float),
+                &blendWeights) ||
+            !checkedDirectBuffer(env, blendIndexBuf,
+                (uint64_t)(uint32_t)blendIndexCount * sizeof(uint32_t),
+                &blendIndices))
+            return false;
         surf.skinning_hasvalue = 1;
         surf.skinning_value.bonesPerVertex = (uint32_t)bonesPerVertex;
-        surf.skinning_value.blendWeights_values = (const float*)
-            env->GetDirectBufferAddress(blendWeightBuf);
+        surf.skinning_value.blendWeights_values = (const float*)blendWeights;
         surf.skinning_value.blendWeights_count = (uint32_t)blendWeightCount;
-        surf.skinning_value.blendIndices_values = (const uint32_t*)
-            env->GetDirectBufferAddress(blendIndexBuf);
+        surf.skinning_value.blendIndices_values = (const uint32_t*)blendIndices;
         surf.skinning_value.blendIndices_count = (uint32_t)blendIndexCount;
     }
+    return true;
 }
 
 // Build an array of surfaces from parallel Java arrays.  Caller owns the
@@ -566,26 +708,71 @@ static remixapi_MeshInfoSurfaceTriangles* buildSurfaces(
     jobjectArray blendIndexBuffers, jintArray blendIndexCounts,
     remixapi_MeshInfoSurfaceTriangles* stackBuf)
 {
+    if (surfaceCount < 0) {
+        logInvalidArgumentOnce("createMesh");
+        return nullptr;
+    }
+    if (surfaceCount == 0)
+        return stackBuf;
+
+    // Every parallel array must cover surfaceCount entries; the skinning
+    // arrays are optional, but a present one must still be long enough.
+    if (!arrayLengthAtLeast(env, vertexBuffers, surfaceCount) ||
+        !arrayLengthAtLeast(env, vertexCounts, surfaceCount) ||
+        !arrayLengthAtLeast(env, indexBuffers, surfaceCount) ||
+        !arrayLengthAtLeast(env, indexCounts, surfaceCount) ||
+        !arrayLengthAtLeast(env, materialHandles, surfaceCount) ||
+        !arrayLengthAtLeast(env, jFlags, surfaceCount) ||
+        (jBonesPerVertex && !arrayLengthAtLeast(env, jBonesPerVertex, surfaceCount)) ||
+        (blendWeightBuffers && !arrayLengthAtLeast(env, blendWeightBuffers, surfaceCount)) ||
+        (blendWeightCounts && !arrayLengthAtLeast(env, blendWeightCounts, surfaceCount)) ||
+        (blendIndexBuffers && !arrayLengthAtLeast(env, blendIndexBuffers, surfaceCount)) ||
+        (blendIndexCounts && !arrayLengthAtLeast(env, blendIndexCounts, surfaceCount))) {
+        logInvalidArgumentOnce("createMesh");
+        return nullptr;
+    }
+
     remixapi_MeshInfoSurfaceTriangles* surfs =
         (surfaceCount <= MAX_STACK_SURFACES) ? stackBuf
-        : new remixapi_MeshInfoSurfaceTriangles[surfaceCount];
+        : new (std::nothrow) remixapi_MeshInfoSurfaceTriangles[surfaceCount];
+    if (!surfs)
+        return nullptr;
 
     jint*  vc  = env->GetIntArrayElements(vertexCounts, nullptr);
-    jint*  ic  = env->GetIntArrayElements(indexCounts, nullptr);
-    jlong* mh  = env->GetLongArrayElements(materialHandles, nullptr);
-    jint*  flags = env->GetIntArrayElements(jFlags, nullptr);
-    jint*  bpv = jBonesPerVertex ? env->GetIntArrayElements(jBonesPerVertex, nullptr) : nullptr;
-    jint*  bwc = blendWeightCounts ? env->GetIntArrayElements(blendWeightCounts, nullptr) : nullptr;
-    jint*  bic = blendIndexCounts ? env->GetIntArrayElements(blendIndexCounts, nullptr) : nullptr;
+    jint*  ic  = vc ? env->GetIntArrayElements(indexCounts, nullptr) : nullptr;
+    jlong* mh  = ic ? env->GetLongArrayElements(materialHandles, nullptr) : nullptr;
+    jint*  flags = mh ? env->GetIntArrayElements(jFlags, nullptr) : nullptr;
+    // Each step is gated on the previous one succeeding: after a failure an
+    // exception is pending and no further JNI call may be made.
+    jint*  bpv = (flags && jBonesPerVertex) ? env->GetIntArrayElements(jBonesPerVertex, nullptr) : nullptr;
+    const bool bpvOk = flags && (!jBonesPerVertex || bpv);
+    jint*  bwc = (bpvOk && blendWeightCounts) ? env->GetIntArrayElements(blendWeightCounts, nullptr) : nullptr;
+    const bool bwcOk = bpvOk && (!blendWeightCounts || bwc);
+    jint*  bic = (bwcOk && blendIndexCounts) ? env->GetIntArrayElements(blendIndexCounts, nullptr) : nullptr;
 
-    for (jint i = 0; i < surfaceCount; i++) {
+    // A null elements pointer means an exception (OOM) is pending; the
+    // release calls below are among the JNI calls still allowed then.
+    bool ok = vc && ic && mh && flags &&
+        (!jBonesPerVertex || bpv) &&
+        (!blendWeightCounts || bwc) &&
+        (!blendIndexCounts || bic);
+
+    for (jint i = 0; ok && i < surfaceCount; i++) {
         jobject vb  = env->GetObjectArrayElement(vertexBuffers, i);
-        jobject ib  = env->GetObjectArrayElement(indexBuffers, i);
-        jobject bwb = blendWeightBuffers ? env->GetObjectArrayElement(blendWeightBuffers, i) : nullptr;
-        jobject bib = blendIndexBuffers  ? env->GetObjectArrayElement(blendIndexBuffers, i)  : nullptr;
+        jobject ib  = env->ExceptionCheck() ? nullptr
+                      : env->GetObjectArrayElement(indexBuffers, i);
+        jobject bwb = (blendWeightBuffers && !env->ExceptionCheck())
+                      ? env->GetObjectArrayElement(blendWeightBuffers, i) : nullptr;
+        jobject bib = (blendIndexBuffers && !env->ExceptionCheck())
+                      ? env->GetObjectArrayElement(blendIndexBuffers, i) : nullptr;
 
-        fillSurface(env, surfs[i], vb, vc[i], ib, ic[i], mh[i], flags[i],
-                     bpv ? bpv[i] : 0, bwb, bwc ? bwc[i] : 0, bib, bic ? bic[i] : 0);
+        if (env->ExceptionCheck()) {
+            ok = false;
+        } else if (!fillSurface(env, surfs[i], vb, vc[i], ib, ic[i], mh[i], flags[i],
+                     bpv ? bpv[i] : 0, bwb, bwc ? bwc[i] : 0, bib, bic ? bic[i] : 0)) {
+            logInvalidArgumentOnce("createMesh");
+            ok = false;
+        }
 
         env->DeleteLocalRef(vb);
         env->DeleteLocalRef(ib);
@@ -593,20 +780,24 @@ static remixapi_MeshInfoSurfaceTriangles* buildSurfaces(
         if (bib) env->DeleteLocalRef(bib);
     }
 
-    env->ReleaseIntArrayElements(vertexCounts, vc, JNI_ABORT);
-    env->ReleaseIntArrayElements(indexCounts, ic, JNI_ABORT);
-    env->ReleaseLongArrayElements(materialHandles, mh, JNI_ABORT);
-    env->ReleaseIntArrayElements(jFlags, flags, JNI_ABORT);
+    if (vc) env->ReleaseIntArrayElements(vertexCounts, vc, JNI_ABORT);
+    if (ic) env->ReleaseIntArrayElements(indexCounts, ic, JNI_ABORT);
+    if (mh) env->ReleaseLongArrayElements(materialHandles, mh, JNI_ABORT);
+    if (flags) env->ReleaseIntArrayElements(jFlags, flags, JNI_ABORT);
     if (bpv) env->ReleaseIntArrayElements(jBonesPerVertex, bpv, JNI_ABORT);
     if (bwc) env->ReleaseIntArrayElements(blendWeightCounts, bwc, JNI_ABORT);
     if (bic) env->ReleaseIntArrayElements(blendIndexCounts, bic, JNI_ABORT);
 
+    if (!ok) {
+        if (surfs != stackBuf) delete[] surfs;
+        return nullptr;
+    }
     return surfs;
 }
 
 static void freeSurfaces(remixapi_MeshInfoSurfaceTriangles* surfs,
                           remixapi_MeshInfoSurfaceTriangles* stackBuf) {
-    if (surfs != stackBuf) delete[] surfs;
+    if (surfs && surfs != stackBuf) delete[] surfs;
 }
 
 
@@ -651,6 +842,8 @@ bool setJavaInstanceField(JNIEnv *env, jclass java_class,
 
 static std::wstring wideString(JNIEnv* env, jstring jText)
 {
+    if (!jText)
+        return std::wstring();
     const jsize length = env->GetStringLength(jText);
     std::wstring text((size_t)length, L'\0');
     env->GetStringRegion(jText, 0, length, (jchar*)text.data());
@@ -659,37 +852,73 @@ static std::wstring wideString(JNIEnv* env, jstring jText)
 
 static jint initializeRuntime(const wchar_t* dllPath)
 {
-    // Extract parent directory for SetDllDirectoryW
-    wchar_t parentDir[MAX_PATH];
-    wcscpy_s(parentDir, dllPath);
-    wchar_t* lastSlash = wcsrchr(parentDir, L'\\');
-    if (!lastSlash) lastSlash = wcsrchr(parentDir, L'/');
-    if (lastSlash) *lastSlash = L'\0';
-    else parentDir[0] = L'\0';
+    std::lock_guard<std::mutex> lock(g_lifecycleMutex);
 
-    if (parentDir[0] != L'\0') {
-        AddDllDirectory(parentDir);
-        SetDllDirectoryW(parentDir);
+    // Idempotent: a second initialize keeps the running runtime instead of
+    // overwriting g_remix, leaking the first DLL handle, and reinstalling
+    // the crash handler over itself.
+    if (g_inited)
+        return REMIXAPI_ERROR_CODE_SUCCESS;
+    if (!dllPath || !dllPath[0])
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+
+    // Parent directory, in a dynamically sized buffer: a deep install path
+    // must not trip a fixed MAX_PATH buffer.
+    std::wstring parentDir(dllPath);
+    const size_t slash = parentDir.find_last_of(L"\\/");
+    if (slash == std::wstring::npos) {
+        parentDir.clear();
+    } else if (slash == 0) {
+        parentDir.resize(1); // root of the current drive
+    } else if (slash == 2 && parentDir[1] == L':') {
+        parentDir.resize(3); // drive root, e.g. C:\\ (not C:, a per-drive cwd)
+    } else {
+        parentDir.resize(slash);
     }
 
-    wchar_t originalCwd[MAX_PATH];
-    DWORD originalCwdLength = GetCurrentDirectoryW(MAX_PATH, originalCwd);
-    if (parentDir[0] != L'\0') {
-        SetCurrentDirectoryW(parentDir);
+    if (!parentDir.empty()) {
+        // Save the SetDllDirectory value we are about to replace so shutdown
+        // and failure paths can restore it.
+        const DWORD needed = GetDllDirectoryW(0, nullptr);
+        if (needed > 0) {
+            std::vector<WCHAR> saved(needed);
+            const DWORD length = GetDllDirectoryW(needed, saved.data());
+            if (length > 0 && length < needed) {
+                g_savedDllDirectory.assign(saved.data(), length);
+                g_hasSavedDllDirectory = true;
+            }
+        }
+        g_dllDirCookie = AddDllDirectory(parentDir.c_str());
+        if (SetDllDirectoryW(parentDir.c_str())) {
+            g_dllDirectoryChanged = true;
+        } else {
+            fprintf(stderr,
+                "[remixbridge] WARNING: SetDllDirectoryW failed (error %lu); "
+                "later plain LoadLibrary calls may not find runtime "
+                "dependencies beside d3d9.dll.\n",
+                (unsigned long)GetLastError());
+            fflush(stderr);
+        }
     }
-    g_remixDll = LoadLibraryW(dllPath);
-    if (originalCwdLength > 0 && originalCwdLength < MAX_PATH) {
-        SetCurrentDirectoryW(originalCwd);
-    }
+
+    // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR resolves d3d9.dll's dependencies from
+    // its own directory, and DEFAULT_DIRS adds the application directory,
+    // System32, and the user directories registered above. Together they
+    // replace the old working-directory switch, which was process-global
+    // state other threads could observe. The registered directories stay in
+    // place while the runtime is loaded, for dependencies it loads lazily
+    // by name, and are removed by clearRuntimeStateLocked.
+    g_remixDll = LoadLibraryExW(dllPath, nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!g_remixDll) {
+        restoreDllDirectoryStateLocked();
         return REMIXAPI_ERROR_CODE_LOAD_LIBRARY_FAILURE;
     }
 
     auto pfnInit = (PFN_remixapi_InitializeLibrary)
         GetProcAddress(g_remixDll, "remixapi_InitializeLibrary");
     if (!pfnInit) {
-        FreeLibrary(g_remixDll);
-        g_remixDll = nullptr;
+        clearRuntimeStateLocked();
         return REMIXAPI_ERROR_CODE_GET_PROC_ADDRESS_FAILURE;
     }
 
@@ -702,35 +931,37 @@ static jint initializeRuntime(const wchar_t* dllPath)
 
     recordJvmImage();
     remixapi_ErrorCode rc = remixCall([&] { return pfnInit(&initInfo, &g_remix); });
-    if (rc == REMIXAPI_ERROR_CODE_SUCCESS) {
-        // ABI sanity check: every function pointer we rely on at runtime must be
-        // populated. A partially-filled vtable indicates the loaded d3d9.dll is
-        // from an older minor version that predates a tail-of-struct addition.
-        // isVersionCompatible on the runtime side should catch this first, but
-        // keep a belt-and-suspenders check for custom/forked runtimes.
-        if (!g_remix.UpdateTextureFromMemory || !g_remix.UpdateMaterial
-                || !g_remix.GetConfigVariableResolved) {
-            fprintf(stderr,
-                "[remixbridge] FATAL: loaded Remix runtime is missing "
-                "required vtable tail entries. "
-                "This indicates an ABI mismatch: expected REMIXAPI v%d.%d.%d "
-                "or newer.\n",
-                REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR, REMIXAPI_VERSION_PATCH);
-            fflush(stderr);
-            memset(&g_remix, 0, sizeof(g_remix));
-            FreeLibrary(g_remixDll);
-            g_remixDll = nullptr;
-            return REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION;
-        }
-        g_inited = true;
-        {
-            std::lock_guard<std::mutex> lock(s_tracyMutex);
-            s_tracyEnabled = true;
-            resetTracyFunctionsLocked();
-        }
-        installCrashHandler();
+    if (rc != REMIXAPI_ERROR_CODE_SUCCESS) {
+        clearRuntimeStateLocked();
+        return (jint)rc;
     }
-    return (jint)rc;
+
+    // ABI sanity check: every function pointer we rely on at runtime must be
+    // populated. A partially-filled vtable indicates the loaded d3d9.dll is
+    // from an older minor version that predates a tail-of-struct addition.
+    // isVersionCompatible on the runtime side should catch this first, but
+    // keep a belt-and-suspenders check for custom/forked runtimes.
+    if (!g_remix.UpdateTextureFromMemory || !g_remix.UpdateMaterial
+            || !g_remix.GetConfigVariableResolved) {
+        fprintf(stderr,
+            "[remixbridge] FATAL: loaded Remix runtime is missing "
+            "required vtable tail entries. "
+            "This indicates an ABI mismatch: expected REMIXAPI v%d.%d.%d "
+            "or newer.\n",
+            REMIXAPI_VERSION_MAJOR, REMIXAPI_VERSION_MINOR, REMIXAPI_VERSION_PATCH);
+        fflush(stderr);
+        clearRuntimeStateLocked();
+        return REMIXAPI_ERROR_CODE_INCOMPATIBLE_VERSION;
+    }
+
+    g_inited = true;
+    {
+        std::lock_guard<std::mutex> tracyLock(s_tracyMutex);
+        s_tracyEnabled = true;
+        resetTracyFunctionsLocked();
+    }
+    installCrashHandler();
+    return REMIXAPI_ERROR_CODE_SUCCESS;
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -807,16 +1038,14 @@ __declspec(dllexport) jint remixbridge_probe_runtime(const wchar_t* dllPath)
 JNIEXPORT jint JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_initialize(JNIEnv* env, jclass, jstring jDllPath)
 {
-    const char* path = env->GetStringUTFChars(jDllPath, nullptr);
-
-    // Convert UTF-8 path to wide string for SetDllDirectoryW / LoadLibraryW
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, path, -1, nullptr, 0);
-    wchar_t* wpath = (wchar_t*)_alloca(wlen * sizeof(wchar_t));
-    MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, wlen);
-
-    env->ReleaseStringUTFChars(jDllPath, path);
-
-    return initializeRuntime(wpath);
+    if (!jDllPath)
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    // Exact UTF-16 path; a modified-UTF-8 round trip would mangle
+    // supplementary-plane characters in the install path.
+    const std::wstring wpath = wideString(env, jDllPath);
+    if (wpath.empty())
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    return initializeRuntime(wpath.c_str());
 }
 
 // ─── process command line ────────────────────────────────────────────────
@@ -946,18 +1175,25 @@ Java_com_nvidia_rtxremix_RemixBridge_startup(JNIEnv*, jclass,
 JNIEXPORT jint JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_shutdown(JNIEnv*, jclass)
 {
-    if (!g_inited || !g_remix.Shutdown) return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+    std::lock_guard<std::mutex> lock(g_lifecycleMutex);
+    if (!g_inited || !g_remix.Shutdown) {
+        // Repeat shutdown is safe; still drop any stray DLL/search state.
+        if (g_remixDll || g_dllDirCookie || g_dllDirectoryChanged) {
+            uninstallCrashHandler();
+            clearRuntimeStateLocked();
+        }
+        return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+    }
     auto shutdown = g_remix.Shutdown;
     g_inited = false;
     uninstallCrashHandler();
     {
-        std::lock_guard<std::mutex> lock(s_tracyMutex);
+        std::lock_guard<std::mutex> tracyLock(s_tracyMutex);
         s_tracyEnabled = false;
         resetTracyFunctionsLocked();
     }
     jint rc = (jint)remixCall([&] { return shutdown(); });
-    if (g_remixDll) { FreeLibrary(g_remixDll); g_remixDll = nullptr; }
-    memset(&g_remix, 0, sizeof(g_remix));
+    clearRuntimeStateLocked();
     return rc;
 }
 
@@ -1018,6 +1254,7 @@ JNIEXPORT jint JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_dxvkGetInteropInfo(JNIEnv* env, jclass, jobject jOutInteropInfo)
 {
     if (!g_inited || !g_remix.dxvk_GetInteropInfo) return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+    if (!jOutInteropInfo) return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
 
     remixapi_dxvk_InteropInfo info = {};
     remixapi_ErrorCode r = remixCall([&] { return g_remix.dxvk_GetInteropInfo(&info); });
@@ -1130,16 +1367,33 @@ Java_com_nvidia_rtxremix_RemixBridge_destroyMaterial(JNIEnv*, jclass, jlong h)
 
 // ─── textures ────────────────────────────────────────────────────────────
 
+static uint32_t bytesPerPixel(remixapi_TextureFormat fmt);
+
 JNIEXPORT jlong JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_createTextureFromMemory(JNIEnv* env, jclass,
     jlong hash, jobject pixelData, jint width, jint height, jint format, jint purpose)
 {
     if (!g_inited || !g_remix.CreateTextureFromMemory) return 0;
+    if (width <= 0 || height <= 0) {
+        logInvalidArgumentOnce("createTextureFromMemory");
+        return 0;
+    }
+    // An unrecognized format keeps the runtime as the authority on whether
+    // it is supported, but the buffer must still be direct and non-empty.
+    const uint32_t bpp = bytesPerPixel((remixapi_TextureFormat)format);
+    const uint64_t requiredBytes = bpp
+        ? (uint64_t)(uint32_t)width * (uint64_t)(uint32_t)height * bpp
+        : 1;
+    const void* pixels = nullptr;
+    if (!checkedDirectBuffer(env, pixelData, requiredBytes, &pixels)) {
+        logInvalidArgumentOnce("createTextureFromMemory");
+        return 0;
+    }
 
     remixapi_TextureFromMemoryInfo info = {};
     info.sType     = REMIXAPI_STRUCT_TYPE_TEXTURE_FROM_MEMORY_INFO;
     info.hash      = (uint64_t)hash;
-    info.pixelData = (const uint8_t*)env->GetDirectBufferAddress(pixelData);
+    info.pixelData = (const uint8_t*)pixels;
     info.width     = (uint32_t)width;
     info.height    = (uint32_t)height;
     info.format    = (remixapi_TextureFormat)format;
@@ -1154,15 +1408,13 @@ JNIEXPORT jlong JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_createTextureFromFile(JNIEnv* env, jclass, jstring jPath)
 {
     if (!g_inited || !g_remix.CreateTextureFromFile) return 0;
+    if (!jPath) return 0;
 
-    const char* utf8 = env->GetStringUTFChars(jPath, nullptr);
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
-    wchar_t* wpath = (wchar_t*)_alloca(wlen * sizeof(wchar_t));
-    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, wpath, wlen);
-    env->ReleaseStringUTFChars(jPath, utf8);
+    const std::wstring wpath = wideString(env, jPath);
+    if (wpath.empty()) return 0;
 
     remixapi_TextureHandle handle = nullptr;
-    remixapi_ErrorCode rc = remixCall([&] { return g_remix.CreateTextureFromFile(wpath, &handle); });
+    remixapi_ErrorCode rc = remixCall([&] { return g_remix.CreateTextureFromFile(wpath.c_str(), &handle); });
     return (rc == REMIXAPI_ERROR_CODE_SUCCESS) ? (jlong)(uintptr_t)handle : 0;
 }
 
@@ -1367,6 +1619,7 @@ Java_com_nvidia_rtxremix_RemixBridge_createMesh(JNIEnv* env, jclass,
         materialHandles, flags, bonesPerVertex,
         blendWeightBuffers, blendWeightCounts, blendIndexBuffers, blendIndexCounts,
         stackBuf);
+    if (!surfs) return 0;
 
     remixapi_MeshInfo info = {};
     info.sType          = REMIXAPI_STRUCT_TYPE_MESH_INFO;
@@ -1401,13 +1654,11 @@ Java_com_nvidia_rtxremix_RemixBridge_setupCamera(JNIEnv* env, jclass,
     info.pNext = (void*)(uintptr_t)pNext;
     info.type  = (remixapi_CameraType)type;
 
-    jfloat* v = (jfloat*)env->GetPrimitiveArrayCritical(jView, nullptr);
-    memcpy(&info.view, v, 16 * sizeof(float));
-    env->ReleasePrimitiveArrayCritical(jView, v, JNI_ABORT);
-
-    jfloat* p = (jfloat*)env->GetPrimitiveArrayCritical(jProj, nullptr);
-    memcpy(&info.projection, p, 16 * sizeof(float));
-    env->ReleasePrimitiveArrayCritical(jProj, p, JNI_ABORT);
+    if (!copyFloatArray(env, jView, 16, (float*)&info.view) ||
+        !copyFloatArray(env, jProj, 16, (float*)&info.projection)) {
+        logInvalidArgumentOnce("setupCamera");
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
 
     return (jint)remixCall([&] { return g_remix.SetupCamera(&info); });
 }
@@ -1426,7 +1677,7 @@ Java_com_nvidia_rtxremix_RemixBridge_setCameraMediumMaterial(JNIEnv*, jclass, jl
 
 // ─── instances ───────────────────────────────────────────────────────────
 
-static void fillInstanceInfo(JNIEnv* env, remixapi_InstanceInfo& info,
+static bool fillInstanceInfo(JNIEnv* env, remixapi_InstanceInfo& info,
     jlong meshHandle, jfloatArray jTransform, jint categoryFlags,
     jint doubleSided, jlong pNext)
 {
@@ -1437,9 +1688,7 @@ static void fillInstanceInfo(JNIEnv* env, remixapi_InstanceInfo& info,
     info.mesh          = (remixapi_MeshHandle)(uintptr_t)meshHandle;
     info.doubleSided   = (uint32_t)doubleSided;
 
-    jfloat* t = (jfloat*)env->GetPrimitiveArrayCritical(jTransform, nullptr);
-    memcpy(&info.transform, t, 12 * sizeof(float));
-    env->ReleasePrimitiveArrayCritical(jTransform, t, JNI_ABORT);
+    return copyFloatArray(env, jTransform, 12, (float*)&info.transform);
 }
 
 JNIEXPORT jint JNICALL
@@ -1450,8 +1699,11 @@ Java_com_nvidia_rtxremix_RemixBridge_drawInstance(JNIEnv* env, jclass,
     if (!g_inited || !g_remix.DrawInstance) return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
 
     remixapi_InstanceInfo info;
-    fillInstanceInfo(env, info, meshHandle, jTransform, categoryFlags,
-                     doubleSided, pNext);
+    if (!fillInstanceInfo(env, info, meshHandle, jTransform, categoryFlags,
+                     doubleSided, pNext)) {
+        logInvalidArgumentOnce("drawInstance");
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
     return (jint)remixCall([&] { return g_remix.DrawInstance(&info); });
 }
 
@@ -1463,8 +1715,11 @@ Java_com_nvidia_rtxremix_RemixBridge_sceneInstanceAdd(JNIEnv* env, jclass,
     if (!g_inited || !g_remix.SceneInstanceAdd) return 0;
 
     remixapi_InstanceInfo info;
-    fillInstanceInfo(env, info, meshHandle, jTransform, categoryFlags,
-                     doubleSided, pNext);
+    if (!fillInstanceInfo(env, info, meshHandle, jTransform, categoryFlags,
+                     doubleSided, pNext)) {
+        logInvalidArgumentOnce("sceneInstanceAdd");
+        return 0;
+    }
 
     remixapi_SceneInstanceHandle handle = nullptr;
     remixapi_ErrorCode rc = remixCall([&] { return g_remix.SceneInstanceAdd(&info, &handle); });
@@ -1481,8 +1736,11 @@ Java_com_nvidia_rtxremix_RemixBridge_sceneInstanceUpdate(JNIEnv* env, jclass,
     }
 
     remixapi_InstanceInfo info;
-    fillInstanceInfo(env, info, meshHandle, jTransform, categoryFlags,
-                     doubleSided, pNext);
+    if (!fillInstanceInfo(env, info, meshHandle, jTransform, categoryFlags,
+                     doubleSided, pNext)) {
+        logInvalidArgumentOnce("sceneInstanceUpdate");
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
     return (jint)remixCall([&] { return g_remix.SceneInstanceUpdate(
         (remixapi_SceneInstanceHandle)(uintptr_t)sceneInstanceHandle, &info); });
 }
@@ -1538,8 +1796,14 @@ Java_com_nvidia_rtxremix_RemixBridge_setConfigVariable(JNIEnv* env, jclass,
     jstring jKey, jstring jValue)
 {
     if (!g_inited || !g_remix.SetConfigVariable) return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+    if (!jKey || !jValue) return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     const char* key   = env->GetStringUTFChars(jKey, nullptr);
-    const char* value = env->GetStringUTFChars(jValue, nullptr);
+    const char* value = key ? env->GetStringUTFChars(jValue, nullptr) : nullptr;
+    if (!key || !value) {
+        if (key) env->ReleaseStringUTFChars(jKey, key);
+        if (value) env->ReleaseStringUTFChars(jValue, value);
+        return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
     jint rc = (jint)remixCall([&] { return g_remix.SetConfigVariable(key, value); });
     env->ReleaseStringUTFChars(jKey, key);
     env->ReleaseStringUTFChars(jValue, value);
@@ -1553,11 +1817,19 @@ Java_com_nvidia_rtxremix_RemixBridge_getConfigVariableResolved(JNIEnv* env, jcla
     if (!g_inited || !g_remix.GetConfigVariableResolved) return -REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
     if (!jKey) return -REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     const char* key = env->GetStringUTFChars(jKey, nullptr);
+    if (!key) return -REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    const jsize valueCapacity = jValue ? env->GetArrayLength(jValue) : 0;
     jbyte* value = jValue ? env->GetByteArrayElements(jValue, nullptr) : nullptr;
+    // A zero-length buffer is a size query and may legitimately come back
+    // null; only a non-empty buffer failing to pin is an error.
+    if (valueCapacity > 0 && !value) {
+        env->ReleaseStringUTFChars(jKey, key);
+        return -REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
+    }
     remixapi_ConfigVariableResolvedInfo info = remixapi_ConfigVariableResolvedInfo_init();
     info.key = key;
     info.value = (char*)value;
-    info.valueSize = jValue ? (uint32_t)env->GetArrayLength(jValue) : 0;
+    info.valueSize = (uint32_t)valueCapacity;
     remixapi_ErrorCode rc = remixCall([&] { return g_remix.GetConfigVariableResolved(&info); });
     if (value) {
         env->ReleaseByteArrayElements(jValue, value,
@@ -1576,7 +1848,9 @@ Java_com_nvidia_rtxremix_RemixBridge_acquireConfigLayer(JNIEnv* env, jclass,
     jstring jPath, jfloat priority, jfloat blendThreshold)
 {
     if (!g_inited || !g_remix.AcquireConfigLayer) return 0;
+    if (!jPath) return 0;
     const char* path = env->GetStringUTFChars(jPath, nullptr);
+    if (!path) return 0;
     remixapi_ConfigLayerHandle handle = nullptr;
     remixapi_ErrorCode rc = remixCall([&] { return g_remix.AcquireConfigLayer(
         path, (float)priority, (float)blendThreshold, &handle); });
@@ -1627,6 +1901,7 @@ JNIEXPORT jint JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_dxvkRegisterD3D9Device(JNIEnv*, jclass, jlong device)
 {
     if (!g_inited || !g_remix.dxvk_RegisterD3D9Device) return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+    if (!device) return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     return (jint)remixCall([&] { return g_remix.dxvk_RegisterD3D9Device((IDirect3DDevice9Ex*)(uintptr_t)device); });
 }
 
@@ -1639,6 +1914,7 @@ Java_com_nvidia_rtxremix_RemixBridge_dxvkGetExternalSwapchain(JNIEnv* env, jclas
     if (rc != REMIXAPI_ERROR_CODE_SUCCESS) return nullptr;
 
     jlongArray arr = env->NewLongArray(3);
+    if (!arr) return nullptr; // OutOfMemoryError pending
     jlong vals[3] = { (jlong)vkImage, (jlong)semDone, (jlong)semResume };
     env->SetLongArrayRegion(arr, 0, 3, vals);
     return arr;
@@ -1648,6 +1924,7 @@ JNIEXPORT jlong JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_dxvkGetVkImage(JNIEnv*, jclass, jlong surface)
 {
     if (!g_inited || !g_remix.dxvk_GetVkImage) return 0;
+    if (!surface) return 0;
     uint64_t vkImage = 0;
     remixapi_ErrorCode rc = remixCall([&] { return g_remix.dxvk_GetVkImage(
         (IDirect3DSurface9*)(uintptr_t)surface, &vkImage); });
@@ -1659,6 +1936,7 @@ Java_com_nvidia_rtxremix_RemixBridge_dxvkCopyRenderingOutput(JNIEnv*, jclass,
     jlong surface, jint type)
 {
     if (!g_inited || !g_remix.dxvk_CopyRenderingOutput) return REMIXAPI_ERROR_CODE_NOT_INITIALIZED;
+    if (!surface) return REMIXAPI_ERROR_CODE_INVALID_ARGUMENTS;
     return (jint)remixCall([&] { return g_remix.dxvk_CopyRenderingOutput(
         (IDirect3DSurface9*)(uintptr_t)surface,
         (remixapi_dxvk_CopyRenderingOutputType)type); });
@@ -1681,6 +1959,7 @@ JNIEXPORT jlong JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_d3d9CreateDevice(JNIEnv*, jclass,
     jlong pD3D9ExJ, jlong hwndJ, jint width, jint height)
 {
+    if (!pD3D9ExJ || width <= 0 || height <= 0) return 0;
     auto pD3D9Ex = (IDirect3D9Ex*)(uintptr_t)pD3D9ExJ;
     HWND hwnd    = (HWND)(uintptr_t)hwndJ;
 
@@ -1711,9 +1990,11 @@ Java_com_nvidia_rtxremix_RemixBridge_d3d9CreateDevice(JNIEnv*, jclass,
 
     // IDirect3D9Ex vtable[20] = CreateDeviceEx
     void** vtable = *(void***)pD3D9Ex;
+    if (!vtable) return 0;
     typedef HRESULT(__stdcall* PFN_CreateDeviceEx)(
         IDirect3D9Ex*, UINT, UINT, HWND, DWORD, void*, void*, void**);
     auto pfnCreate = (PFN_CreateDeviceEx)vtable[20];
+    if (!pfnCreate) return 0;
 
     IDirect3DDevice9Ex* pDevice = nullptr;
     HRESULT hr = remixCall([&] {
@@ -1726,13 +2007,16 @@ JNIEXPORT jlong JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_d3d9CreateRenderTarget(JNIEnv*, jclass,
     jlong pDeviceJ, jint width, jint height, jint format)
 {
+    if (!pDeviceJ || width <= 0 || height <= 0 || format < 0) return 0;
     auto pDevice = (IDirect3DDevice9Ex*)(uintptr_t)pDeviceJ;
     void** vtable = *(void***)pDevice;
+    if (!vtable) return 0;
 
     // IDirect3DDevice9 vtable[28] = CreateRenderTarget
     typedef HRESULT(__stdcall* PFN_CreateRT)(
         IDirect3DDevice9Ex*, UINT, UINT, UINT, UINT, DWORD, BOOL, void**, void*);
     auto pfnCreateRT = (PFN_CreateRT)vtable[28];
+    if (!pfnCreateRT) return 0;
 
     IDirect3DSurface9* pSurface = nullptr;
     HRESULT hr = remixCall([&] {
@@ -1747,8 +2031,10 @@ JNIEXPORT jint JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_d3d9Reset(JNIEnv*, jclass,
     jlong pDeviceJ, jint width, jint height)
 {
+    if (!pDeviceJ || width <= 0 || height <= 0) return (jint)E_INVALIDARG;
     auto pDevice = (IDirect3DDevice9Ex*)(uintptr_t)pDeviceJ;
     void** vtable = *(void***)pDevice;
+    if (!vtable) return (jint)E_INVALIDARG;
 
     struct {
         UINT  BackBufferWidth;
@@ -1776,17 +2062,21 @@ Java_com_nvidia_rtxremix_RemixBridge_d3d9Reset(JNIEnv*, jclass,
     // vtable[16] = Reset
     typedef HRESULT(__stdcall* PFN_Reset)(IDirect3DDevice9Ex*, void*);
     auto pfnReset = (PFN_Reset)vtable[16];
+    if (!pfnReset) return (jint)E_INVALIDARG;
     return (jint)remixCall([&] { return pfnReset(pDevice, &pp); });
 }
 
 JNIEXPORT jint JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_d3d9Present(JNIEnv*, jclass, jlong pDeviceJ)
 {
+    if (!pDeviceJ) return (jint)E_INVALIDARG;
     auto pDevice = (IDirect3DDevice9Ex*)(uintptr_t)pDeviceJ;
     void** vtable = *(void***)pDevice;
+    if (!vtable) return (jint)E_INVALIDARG;
     // vtable[17] = Present
     typedef HRESULT(__stdcall* PFN_Present)(IDirect3DDevice9Ex*, void*, void*, HWND, void*);
     auto pfnPresent = (PFN_Present)vtable[17];
+    if (!pfnPresent) return (jint)E_INVALIDARG;
     return (jint)remixCall([&] { return pfnPresent(pDevice, nullptr, nullptr, nullptr, nullptr); });
 }
 
@@ -1796,9 +2086,11 @@ Java_com_nvidia_rtxremix_RemixBridge_d3d9Release(JNIEnv*, jclass, jlong comPtr)
     if (comPtr == 0) return 0;
     auto pUnk = (IUnknown*)(uintptr_t)comPtr;
     void** vtable = *(void***)pUnk;
+    if (!vtable) return 0;
     // IUnknown vtable[2] = Release
     typedef ULONG(__stdcall* PFN_Release)(IUnknown*);
     auto pfnRelease = (PFN_Release)vtable[2];
+    if (!pfnRelease) return 0;
     return (jint)remixCall([&] { return pfnRelease(pUnk); });
 }
 
@@ -1816,7 +2108,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocOpaqueExt(JNIEnv*, jclass,
     jint alphaTestType, jint alphaRefValue, jfloat displaceOut,
     jlong chainNext)
 {
-    auto* ext = new remixapi_MaterialInfoOpaqueEXT{};
+    auto* ext = new (std::nothrow) remixapi_MaterialInfoOpaqueEXT{};
+    if (!ext) return 0;
     ext->sType                      = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT;
     ext->pNext                      = (void*)(uintptr_t)chainNext;
     ext->roughnessTexture           = (remixapi_TextureHandle)(uintptr_t)roughTex;
@@ -1858,7 +2151,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocOpaqueSubsurfaceExt(JNIEnv*, jclass,
     jlong radTex,
     jlong chainNext)
 {
-    auto* ext = new remixapi_MaterialInfoOpaqueSubsurfaceEXT{};
+    auto* ext = new (std::nothrow) remixapi_MaterialInfoOpaqueSubsurfaceEXT{};
+    if (!ext) return 0;
     ext->sType                                = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_SUBSURFACE_EXT;
     ext->pNext                                = (void*)(uintptr_t)chainNext;
     ext->subsurfaceTransmittanceTexture       = (remixapi_TextureHandle)(uintptr_t)transTex;
@@ -1885,7 +2179,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocTranslucentExt(JNIEnv*, jclass,
     jboolean useDiffuse,
     jlong chainNext)
 {
-    auto* ext = new remixapi_MaterialInfoTranslucentEXT{};
+    auto* ext = new (std::nothrow) remixapi_MaterialInfoTranslucentEXT{};
+    if (!ext) return 0;
     ext->sType                          = REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TRANSLUCENT_EXT;
     ext->pNext                          = (void*)(uintptr_t)chainNext;
     ext->transmittanceTexture           = (remixapi_TextureHandle)(uintptr_t)transTex;
@@ -1910,7 +2205,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocBlendExt(JNIEnv*, jclass,
     jint writeMask, jboolean isVertexBaked,
     jlong chainNext)
 {
-    auto* ext = new remixapi_InstanceInfoBlendEXT{};
+    auto* ext = new (std::nothrow) remixapi_InstanceInfoBlendEXT{};
+    if (!ext) return 0;
     ext->sType                       = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT;
     ext->pNext                       = (void*)(uintptr_t)chainNext;
     ext->alphaTestEnabled            = alphaTestEnabled ? 1u : 0u;
@@ -1940,15 +2236,34 @@ JNIEXPORT jlong JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_allocBoneTransformsExt(JNIEnv* env, jclass,
     jobject transforms, jint count, jlong chainNext)
 {
-    auto* ext = new remixapi_InstanceInfoBoneTransformsEXT{};
+    if (count < 0) {
+        logInvalidArgumentOnce("allocBoneTransformsExt");
+        return 0;
+    }
+    // 12 floats per transform. The capacity check runs before allocating,
+    // so a huge count against a small buffer never reaches new.
+    const size_t bytes = (size_t)(uint32_t)count * 48;
+    const void* src = nullptr;
+    if (!checkedDirectBuffer(env, transforms, (uint64_t)bytes, &src)) {
+        logInvalidArgumentOnce("allocBoneTransformsExt");
+        return 0;
+    }
+
+    auto* ext = new (std::nothrow) remixapi_InstanceInfoBoneTransformsEXT{};
+    if (!ext) return 0;
     ext->sType                = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT;
     ext->pNext                = (void*)(uintptr_t)chainNext;
     ext->boneTransforms_count = (uint32_t)count;
 
-    // Copy the transform data so the ByteBuffer can be reused immediately
-    size_t bytes = (size_t)count * 48; // 12 floats * 4 bytes
-    auto* copy = new uint8_t[bytes];
-    memcpy(copy, env->GetDirectBufferAddress(transforms), bytes);
+    // Copy the transform data so the ByteBuffer can be reused immediately.
+    // Keep values non-null even for count 0, as the old new uint8_t[0] did.
+    auto* copy = new (std::nothrow) uint8_t[bytes ? bytes : 1];
+    if (!copy) {
+        delete ext;
+        return 0;
+    }
+    if (bytes)
+        memcpy(copy, src, bytes);
     ext->boneTransforms_values = (const remixapi_Transform*)copy;
 
     return (jlong)(uintptr_t)ext;
@@ -1958,14 +2273,30 @@ JNIEXPORT jlong JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_allocGpuInstancingExt(JNIEnv* env, jclass,
     jobject transforms, jint count, jlong chainNext)
 {
-    auto* ext = new remixapi_InstanceInfoGpuInstancingEXT{};
+    if (count < 0) {
+        logInvalidArgumentOnce("allocGpuInstancingExt");
+        return 0;
+    }
+    const size_t bytes = (size_t)(uint32_t)count * 48;
+    const void* src = nullptr;
+    if (!checkedDirectBuffer(env, transforms, (uint64_t)bytes, &src)) {
+        logInvalidArgumentOnce("allocGpuInstancingExt");
+        return 0;
+    }
+
+    auto* ext = new (std::nothrow) remixapi_InstanceInfoGpuInstancingEXT{};
+    if (!ext) return 0;
     ext->sType                    = REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT;
     ext->pNext                    = (void*)(uintptr_t)chainNext;
     ext->instanceTransforms_count = (uint32_t)count;
 
-    size_t bytes = (size_t)count * 48;
-    auto* copy = new uint8_t[bytes];
-    memcpy(copy, env->GetDirectBufferAddress(transforms), bytes);
+    auto* copy = new (std::nothrow) uint8_t[bytes ? bytes : 1];
+    if (!copy) {
+        delete ext;
+        return 0;
+    }
+    if (bytes)
+        memcpy(copy, src, bytes);
     ext->instanceTransforms_values = (const remixapi_Transform*)copy;
 
     return (jlong)(uintptr_t)ext;
@@ -1980,7 +2311,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocSphereExt(JNIEnv*, jclass,
     jfloat volRadScale,
     jlong chainNext)
 {
-    auto* ext = new remixapi_LightInfoSphereEXT{};
+    auto* ext = new (std::nothrow) remixapi_LightInfoSphereEXT{};
+    if (!ext) return 0;
     ext->sType                  = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT;
     ext->pNext                  = (void*)(uintptr_t)chainNext;
     ext->position               = { px, py, pz };
@@ -2000,7 +2332,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocDistantExt(JNIEnv*, jclass,
     jfloat angDiam, jfloat volRadScale,
     jlong chainNext)
 {
-    auto* ext = new remixapi_LightInfoDistantEXT{};
+    auto* ext = new (std::nothrow) remixapi_LightInfoDistantEXT{};
+    if (!ext) return 0;
     ext->sType                   = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT;
     ext->pNext                   = (void*)(uintptr_t)chainNext;
     ext->direction               = { dx, dy, dz };
@@ -2021,7 +2354,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocRectExt(JNIEnv*, jclass,
     jfloat volRadScale,
     jlong chainNext)
 {
-    auto* ext = new remixapi_LightInfoRectEXT{};
+    auto* ext = new (std::nothrow) remixapi_LightInfoRectEXT{};
+    if (!ext) return 0;
     ext->sType              = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_RECT_EXT;
     ext->pNext              = (void*)(uintptr_t)chainNext;
     ext->position           = { px, py, pz };
@@ -2051,7 +2385,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocDiskExt(JNIEnv*, jclass,
     jfloat volRadScale,
     jlong chainNext)
 {
-    auto* ext = new remixapi_LightInfoDiskEXT{};
+    auto* ext = new (std::nothrow) remixapi_LightInfoDiskEXT{};
+    if (!ext) return 0;
     ext->sType              = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISK_EXT;
     ext->pNext              = (void*)(uintptr_t)chainNext;
     ext->position           = { px, py, pz };
@@ -2078,7 +2413,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocCylinderExt(JNIEnv*, jclass,
     jfloat volRadScale,
     jlong chainNext)
 {
-    auto* ext = new remixapi_LightInfoCylinderEXT{};
+    auto* ext = new (std::nothrow) remixapi_LightInfoCylinderEXT{};
+    if (!ext) return 0;
     ext->sType                   = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_CYLINDER_EXT;
     ext->pNext                   = (void*)(uintptr_t)chainNext;
     ext->position                = { px, py, pz };
@@ -2094,16 +2430,19 @@ Java_com_nvidia_rtxremix_RemixBridge_allocDomeExt(JNIEnv* env, jclass,
     jfloatArray jTransform, jlong colorTex, jfloat opacity, jint blendType,
     jlong chainNext)
 {
-    auto* ext = new remixapi_LightInfoDomeEXT{};
+    auto* ext = new (std::nothrow) remixapi_LightInfoDomeEXT{};
+    if (!ext) return 0;
     ext->sType        = REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DOME_EXT;
     ext->pNext        = (void*)(uintptr_t)chainNext;
     ext->colorTexture = (remixapi_TextureHandle)(uintptr_t)colorTex;
     ext->opacity      = opacity;
     ext->blendType    = blendType;
 
-    jfloat* t = (jfloat*)env->GetPrimitiveArrayCritical(jTransform, nullptr);
-    memcpy(&ext->transform, t, 12 * sizeof(float));
-    env->ReleasePrimitiveArrayCritical(jTransform, t, JNI_ABORT);
+    if (!copyFloatArray(env, jTransform, 12, (float*)&ext->transform)) {
+        logInvalidArgumentOnce("allocDomeExt");
+        delete ext;
+        return 0;
+    }
 
     return (jlong)(uintptr_t)ext;
 }
@@ -2117,7 +2456,8 @@ Java_com_nvidia_rtxremix_RemixBridge_allocCameraParamExt(JNIEnv*, jclass,
     jfloat fovY, jfloat aspect, jfloat nearP, jfloat farP,
     jlong chainNext)
 {
-    auto* ext = new remixapi_CameraInfoParameterizedEXT{};
+    auto* ext = new (std::nothrow) remixapi_CameraInfoParameterizedEXT{};
+    if (!ext) return 0;
     ext->sType          = REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT;
     ext->pNext          = (void*)(uintptr_t)chainNext;
     ext->position       = { px, py, pz };
@@ -2131,33 +2471,81 @@ Java_com_nvidia_rtxremix_RemixBridge_allocCameraParamExt(JNIEnv*, jclass,
     return (jlong)(uintptr_t)ext;
 }
 
+// Common head of every alloc*Ext struct: sType first, then pNext.
+struct ExtHeader {
+    uint32_t sType;
+    void* pNext;
+};
+
+// Deletes one extension node (and its copied transform array for bone /
+// GPU-instancing nodes) without following pNext.
+static void deleteExtNode(void* current)
+{
+    uint32_t sType = ((ExtHeader*)current)->sType;
+
+    // For bone/gpu-instancing extensions, also free the copied transform array.
+    if (sType == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT) {
+        auto* bone = (remixapi_InstanceInfoBoneTransformsEXT*)current;
+        delete[] (uint8_t*)bone->boneTransforms_values;
+    } else if (sType == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT) {
+        auto* gpu = (remixapi_InstanceInfoGpuInstancingEXT*)current;
+        delete[] (uint8_t*)gpu->instanceTransforms_values;
+    }
+
+    // Each alloc*Ext allocates with new T{}, so release with the
+    // matching delete expression (which also handles any over-aligned
+    // struct's aligned allocation). An unrecognized sType keeps the
+    // old operator delete fallback.
+    switch (sType) {
+        case REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_EXT:
+            delete (remixapi_MaterialInfoOpaqueEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_OPAQUE_SUBSURFACE_EXT:
+            delete (remixapi_MaterialInfoOpaqueSubsurfaceEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_MATERIAL_INFO_TRANSLUCENT_EXT:
+            delete (remixapi_MaterialInfoTranslucentEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BLEND_EXT:
+            delete (remixapi_InstanceInfoBlendEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT:
+            delete (remixapi_InstanceInfoBoneTransformsEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT:
+            delete (remixapi_InstanceInfoGpuInstancingEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_SPHERE_EXT:
+            delete (remixapi_LightInfoSphereEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISTANT_EXT:
+            delete (remixapi_LightInfoDistantEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_RECT_EXT:
+            delete (remixapi_LightInfoRectEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DISK_EXT:
+            delete (remixapi_LightInfoDiskEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_CYLINDER_EXT:
+            delete (remixapi_LightInfoCylinderEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_LIGHT_INFO_DOME_EXT:
+            delete (remixapi_LightInfoDomeEXT*)current; break;
+        case REMIXAPI_STRUCT_TYPE_CAMERA_INFO_PARAMETERIZED_EXT:
+            delete (remixapi_CameraInfoParameterizedEXT*)current; break;
+        default:
+            operator delete(current); break;
+    }
+}
+
 JNIEXPORT void JNICALL
 Java_com_nvidia_rtxremix_RemixBridge_freeExt(JNIEnv*, jclass, jlong extPtr)
 {
-    struct ExtHeader {
-        uint32_t sType;
-        void* pNext;
-    };
-
     void* current = (void*)(uintptr_t)extPtr;
     while (current != nullptr) {
-        auto* header = (ExtHeader*)current;
-        uint32_t sType = header->sType;
-        void* next = header->pNext;
-
-        // For bone/gpu-instancing extensions, also free the copied transform array.
-        if (sType == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_BONE_TRANSFORMS_EXT) {
-            auto* bone = (remixapi_InstanceInfoBoneTransformsEXT*)current;
-            delete[] (uint8_t*)bone->boneTransforms_values;
-        } else if (sType == REMIXAPI_STRUCT_TYPE_INSTANCE_INFO_GPU_INSTANCING_EXT) {
-            auto* gpu = (remixapi_InstanceInfoGpuInstancingEXT*)current;
-            delete[] (uint8_t*)gpu->instanceTransforms_values;
-        }
-
-        // All extension structs are allocated with operator new, so this is safe
-        // regardless of the actual type -- they're all POD-like.
-        operator delete(current);
+        void* next = ((ExtHeader*)current)->pNext;
+        deleteExtNode(current);
         current = next;
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_nvidia_rtxremix_RemixBridge_freeExtNode(JNIEnv*, jclass, jlong extPtr)
+{
+    void* current = (void*)(uintptr_t)extPtr;
+    if (current != nullptr) {
+        // Single node only: the rest of the pNext chain stays the caller's.
+        deleteExtNode(current);
     }
 }
 
@@ -2243,6 +2631,7 @@ JNIEXPORT void JNICALL Java_com_nvidia_rtxremix_RemixBridge_tracyFrameMark(
     const char* cname = nullptr;
     if (name) {
         cname = env->GetStringUTFChars(name, nullptr);
+        if (!cname) return;
     }
     remixCall([&] { s_emitFrameMark(cname); });
     if (name) {

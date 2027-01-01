@@ -10,6 +10,11 @@ import java.util.function.BiConsumer;
  * Tracks post-processing values exposed by the host's settings screen. The
  * authored defaults live in {@code rtx.conf}, so construction is write-free.
  * Live edits, persisted overrides, and Reset appliers call the writer.
+ *
+ * <p>The writer runs before the local field changes, so a writer failure leaves
+ * the getter and the runtime agreeing on the old value instead of forking.
+ * Non-finite values are rejected: writing "NaN"/"Infinity" into the config
+ * would poison the runtime value.
  */
 public final class PostProcessingSettings {
 
@@ -34,55 +39,60 @@ public final class PostProcessingSettings {
     private float highLightAdaptation = DEFAULT_HIGH_LIGHT_ADAPTATION;
 
     public PostProcessingSettings(BiConsumer<String, String> configWriter) {
+        if (configWriter == null) throw new NullPointerException("configWriter");
         this.configWriter = configWriter;
     }
 
-    public float getExposure() {
+    public synchronized float getExposure() {
         return exposure;
     }
 
-    public void setExposure(float value) {
-        exposure = value;
+    public synchronized void setExposure(float value) {
         apply(EXPOSURE_KEY, value);
+        exposure = value;
     }
 
-    public float getShadowLevel() {
+    public synchronized float getShadowLevel() {
         return shadowLevel;
     }
 
-    public void setShadowLevel(float value) {
-        shadowLevel = value;
+    public synchronized void setShadowLevel(float value) {
         apply(SHADOWS_KEY, value);
+        shadowLevel = value;
     }
 
-    public float getHighlightsLevel() {
+    public synchronized float getHighlightsLevel() {
         return highlightsLevel;
     }
 
-    public void setHighlightsLevel(float value) {
-        highlightsLevel = value;
+    public synchronized void setHighlightsLevel(float value) {
         apply(HIGHLIGHTS_KEY, value);
+        highlightsLevel = value;
     }
 
-    public float getLowLightAdaptation() {
+    public synchronized float getLowLightAdaptation() {
         return lowLightAdaptation;
     }
 
-    public void setLowLightAdaptation(float value) {
-        lowLightAdaptation = value;
+    public synchronized void setLowLightAdaptation(float value) {
         apply(LOW_LIGHT_ADAPTATION_KEY, value);
+        lowLightAdaptation = value;
     }
 
-    public float getHighLightAdaptation() {
+    public synchronized float getHighLightAdaptation() {
         return highLightAdaptation;
     }
 
-    public void setHighLightAdaptation(float value) {
-        highLightAdaptation = value;
+    public synchronized void setHighLightAdaptation(float value) {
         apply(HIGH_LIGHT_ADAPTATION_KEY, value);
+        highLightAdaptation = value;
     }
 
     private void apply(String key, float value) {
+        if (Float.isNaN(value) || Float.isInfinite(value)) {
+            throw new IllegalArgumentException(
+                    "Post-processing value for " + key + " must be finite: " + value);
+        }
         configWriter.accept(key, Float.toString(value));
     }
 }

@@ -40,6 +40,9 @@ public class InstanceInfo {
         }
 
         public Builder transform(Transform transform) {
+            if (transform == null) {
+                throw new IllegalArgumentException("transform must not be null");
+            }
             this.transform = transform;
             return this;
         }

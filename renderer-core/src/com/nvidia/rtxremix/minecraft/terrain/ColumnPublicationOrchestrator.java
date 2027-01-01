@@ -19,6 +19,8 @@ import com.nvidia.rtxremix.minecraft.asset.RemixMesh;
 import com.nvidia.rtxremix.minecraft.asset.RemixMeshStore;
 import com.nvidia.rtxremix.minecraft.terrain.capture.SectionMeshData;
 import com.nvidia.rtxremix.minecraft.util.LongObjectMap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -27,6 +29,7 @@ import java.util.List;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
@@ -38,6 +41,8 @@ import java.util.concurrent.locks.LockSupport;
  * resurrection, and retirement remains on the calling render thread.
  */
 public final class ColumnPublicationOrchestrator {
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(ColumnPublicationOrchestrator.class);
     private static final int DEFAULT_MESH_BUILD_THREADS = Math.max(1,
             Math.min(4, Runtime.getRuntime().availableProcessors() / 4));
     private static final int MESH_BUILD_THREADS = Math.max(1,
@@ -57,6 +62,9 @@ public final class ColumnPublicationOrchestrator {
             COLUMN_STREAM_SETTLE_FRAMES,
             Integer.getInteger("rtxremix.chunk.columnStreamMaxWaitFrames", 30));
     private static final int DIAGNOSTICS_REFRESH_FRAMES = 8;
+    /** Bounded wait for in-flight builds during clear/shutdown. */
+    private static final long CLEAR_TIMEOUT_MS = Math.max(100L,
+            Long.getLong("rtxremix.chunk.clearTimeoutMs", 5_000L));
 
     private final TerrainState terrain;
     private final BlockMeshBuilder meshBuilder;
@@ -271,16 +279,33 @@ public final class ColumnPublicationOrchestrator {
                     @Override
                     public void run() {
                         try {
-                            result.pages = meshBuilder.buildColumnMesh(
-                                    state.cx, state.cz, snapshots, submittedMask, materials);
-                            long actualBytes = estimatePageBytes(result.pages);
-                            long reservedBytes = result.accountedBytes;
-                            result.accountedBytes = actualBytes;
-                            pendingMeshBytes.addAndGet(actualBytes - reservedBytes);
+                            BlockMeshBuilder.MeshPage[] builtPages =
+                                    meshBuilder.buildColumnMesh(
+                                            state.cx, state.cz, snapshots,
+                                            submittedMask, materials);
+                            synchronized (result) {
+                                if (result.abandoned) {
+                                    // clear() timed out and already settled
+                                    // the accounting; the worker owns the
+                                    // pages it just built.
+                                    disposePages(builtPages);
+                                } else {
+                                    result.pages = builtPages;
+                                    long actualBytes = estimatePageBytes(builtPages);
+                                    long reservedBytes = result.accountedBytes;
+                                    result.accountedBytes = actualBytes;
+                                    pendingMeshBytes.addAndGet(
+                                            actualBytes - reservedBytes);
+                                }
+                            }
                         } catch (Throwable failure) {
-                            disposePages(result.pages);
-                            result.pages = null;
-                            result.failure = failure;
+                            synchronized (result) {
+                                disposePages(result.pages);
+                                result.pages = null;
+                                if (!result.abandoned) {
+                                    result.failure = failure;
+                                }
+                            }
                         } finally {
                             releaseSnapshots(snapshots);
                             result.complete = true;
@@ -587,15 +612,26 @@ public final class ColumnPublicationOrchestrator {
             abortInstall(activeInstall);
             activeInstall = null;
         }
+        long deadline = System.nanoTime()
+                + TimeUnit.MILLISECONDS.toNanos(CLEAR_TIMEOUT_MS);
+        boolean interrupted = false;
         while (pendingResults.get() > 0) {
             MeshBuildResult stale = pollCompletedBuild();
             if (stale != null) {
                 disposePages(stale.pages);
                 pendingMeshBytes.addAndGet(-stale.accountedBytes);
                 pendingResults.decrementAndGet();
+            } else if (System.nanoTime() >= deadline
+                    || Thread.currentThread().isInterrupted()) {
+                interrupted = Thread.currentThread().isInterrupted();
+                abandonPendingBuilds();
+                break;
             } else {
                 LockSupport.parkNanos(100_000L);
             }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
         }
         pendingMeshBytes.set(0);
         for (ColumnRenderState state : renderColumns.values()) {
@@ -615,13 +651,88 @@ public final class ColumnPublicationOrchestrator {
     }
 
     public void destroy() {
-        clear();
-        shutdown();
+        RuntimeException failure = null;
+        try {
+            clear();
+        } catch (RuntimeException exception) {
+            failure = exception;
+        }
+        try {
+            shutdown();
+        } catch (RuntimeException exception) {
+            if (failure == null) {
+                failure = exception;
+            } else {
+                failure.addSuppressed(exception);
+            }
+        }
+        if (failure != null) {
+            throw failure;
+        }
     }
 
-    /** Stops the build workers after the owner has cleared world state. */
+    /**
+     * Stops the build workers after the owner has cleared world state and
+     * waits a bounded time for them to finish, interrupting stragglers.
+     * Callers must clear first: shutdown alone does not settle pending
+     * results, and a later clear abandons whatever never completed.
+     */
     public void shutdown() {
         meshBuildExecutor.shutdown();
+        try {
+            if (!meshBuildExecutor.awaitTermination(
+                    CLEAR_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                LOGGER.warn("Mesh build workers did not stop within {} ms; "
+                        + "interrupting them", CLEAR_TIMEOUT_MS);
+                meshBuildExecutor.shutdownNow();
+                if (!meshBuildExecutor.awaitTermination(1, TimeUnit.SECONDS)) {
+                    LOGGER.warn("Mesh build workers still running after interrupt; "
+                            + "they are daemon threads and will not block exit");
+                }
+            }
+        } catch (InterruptedException interrupted) {
+            meshBuildExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    /**
+     * Settles builds that did not finish within the clear timeout. Each
+     * unfinished result is marked abandoned under its own lock (the worker
+     * checks the same lock before publishing pages or adjusting byte
+     * accounting, and disposes its own pages if it ever returns), removed
+     * from the ready queue, and written off the pending counters exactly
+     * once, so a late completion cannot double-settle.
+     */
+    private void abandonPendingBuilds() {
+        int abandoned = 0;
+        for (MeshBuildResult result : readyQueue) {
+            synchronized (result) {
+                if (result.abandoned) {
+                    continue;
+                }
+                boolean finished = result.complete;
+                result.abandoned = true;
+                if (readyQueue.remove(result)) {
+                    // Pages the worker already published are disposed here;
+                    // pages it builds later are disposed by the worker when
+                    // it sees the abandoned mark under this same lock.
+                    disposePages(result.pages);
+                    result.pages = null;
+                    pendingMeshBytes.addAndGet(-result.accountedBytes);
+                    pendingResults.decrementAndGet();
+                    if (!finished) {
+                        abandoned++;
+                    }
+                }
+            }
+        }
+        if (abandoned > 0) {
+            LOGGER.warn("Terrain clear timed out after {} ms; abandoned {} "
+                            + "unfinished mesh build(s), whose workers will "
+                            + "dispose their pages if they return",
+                    CLEAR_TIMEOUT_MS, abandoned);
+        }
     }
 
     public interface Reporter {
@@ -718,6 +829,10 @@ public final class ColumnPublicationOrchestrator {
 
     private MeshBuildResult pollCompletedBuild() {
         for (MeshBuildResult result : readyQueue) {
+            if (result.abandoned) {
+                readyQueue.remove(result);
+                continue;
+            }
             if (result.complete && readyQueue.remove(result)) return result;
         }
         return null;
@@ -888,6 +1003,8 @@ public final class ColumnPublicationOrchestrator {
         volatile long accountedBytes;
         volatile Throwable failure;
         volatile boolean complete;
+        /** Set by clear() on timeout; guarded by this result's monitor. */
+        volatile boolean abandoned;
 
         MeshBuildResult(ColumnRenderState owner, int generation, int categoryMask,
                         int[] categoryFingerprints, int epoch, long estimatedBytes) {

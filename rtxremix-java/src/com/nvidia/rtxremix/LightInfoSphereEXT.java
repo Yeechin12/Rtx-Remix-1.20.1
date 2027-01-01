@@ -41,6 +41,9 @@ public class LightInfoSphereEXT {
         }
 
         public Builder shaping(LightInfoLightShaping shaping) {
+            if (shaping == null || shaping.direction == null) {
+                throw new IllegalArgumentException("shaping and shaping.direction must not be null");
+            }
             this.shapingEnabled = true;
             this.shapingDirection = shaping.direction;
             this.shapingConeAngleDegrees = shaping.coneAngleDegrees;

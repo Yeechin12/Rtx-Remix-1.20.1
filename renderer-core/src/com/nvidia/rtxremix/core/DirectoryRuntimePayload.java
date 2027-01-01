@@ -126,8 +126,10 @@ public final class DirectoryRuntimePayload {
      * release owned but the current one has retired are removed on every
      * launch until cleanup succeeds.
      *
-     * <p>A current marker skips the SDK copy only while {@code remix-sdk/d3d9.dll}
-     * is present. Missing author-owned files, {@code rtx.conf}, and runtime
+     * <p>A current marker skips the SDK copy only while every file the bundled
+     * SDK tree ships (the bridge, {@code d3d9.dll}, and its dependencies) is
+     * still present and non-empty under {@code remix-sdk/}. Missing
+     * author-owned files, {@code rtx.conf}, and runtime
      * textures are restored on every launch without overwriting authored edits.
      * Recovering a small conf must not drag the whole SDK payload with it.
      *
@@ -170,7 +172,8 @@ public final class DirectoryRuntimePayload {
         if (Files.exists(versionFile)) {
             String existing = new String(Files.readAllBytes(versionFile), StandardCharsets.UTF_8).trim();
             if (markerMatches(existing, expectedMarker)) {
-                if (Files.isRegularFile(remixSdkDir.resolve("d3d9.dll"))) {
+                String missingSdkFile = firstMissingSdkFile(nativeRoot, archDir, remixSdkDir);
+                if (missingSdkFile == null) {
                     cleanupObsoleteRuntimeTextures(gameDir, reporter);
                     if (restoreMissingRtxConf(nativeRoot, gameDir)) {
                         reporter.info("Restored mod-owned " + RTX_CONF
@@ -183,7 +186,8 @@ public final class DirectoryRuntimePayload {
                             + fileCount.get() + " payload file(s)");
                     return;
                 }
-                reporter.info("Native runtime " + expectedMarker + " is missing, re-extracting natives");
+                reporter.info("Native runtime " + expectedMarker + " is missing remix-sdk/"
+                        + missingSdkFile + ", re-extracting natives");
             } else {
                 reporter.info("Marker changed (" + existing + " -> " + expectedMarker
                         + "), re-extracting natives");
@@ -265,6 +269,38 @@ public final class DirectoryRuntimePayload {
                 + (keptCount.get() > 0
                         ? " (kept " + keptCount.get() + " edited file(s); delete one to restore its shipped default)"
                         : ""));
+    }
+
+    /**
+     * Returns the first bundled SDK file that is missing (or truncated to
+     * empty) under the live {@code remix-sdk/}, or null when the installed SDK
+     * is whole. The checklist is derived from the extraction source tree
+     * itself, so it always covers {@code remixbridge.dll}, {@code d3d9.dll},
+     * and every dependency the package ships, with no hand-kept list to drift.
+     * An unreadable tree reports a sentinel so extraction is retried rather
+     * than trusting a marker over a payload that cannot be verified.
+     */
+    static String firstMissingSdkFile(Path nativeRoot, String archDir, Path remixSdkDir) {
+        Path bundledSdk = nativeRoot.resolve(archDir);
+        if (!Files.isDirectory(bundledSdk)) {
+            return archDir + "/";
+        }
+        try (Stream<Path> walk = Files.walk(bundledSdk)) {
+            for (Path bundled : (Iterable<Path>) walk::iterator) {
+                if (!Files.isRegularFile(bundled)) {
+                    continue;
+                }
+                Path relative = bundledSdk.relativize(bundled);
+                Path live = remixSdkDir.resolve(relative.toString());
+                if (!Files.isRegularFile(live)
+                        || (Files.size(live) == 0 && Files.size(bundled) > 0)) {
+                    return relative.toString().replace('\\', '/');
+                }
+            }
+        } catch (IOException e) {
+            return "<unreadable SDK tree: " + e + ">";
+        }
+        return null;
     }
 
     private static void extractAuthorPayload(

@@ -38,23 +38,43 @@ public class RemixMeshSurface {
     private int structuredIndexCount;
 
     private final List<ByteBuffer> extraNativeBuffers = new ArrayList<>();
+    /** Buffers built by the last {@link #toNative()} from the structured arrays. */
+    private ByteBuffer convertedVertexBuffer;
+    private ByteBuffer convertedIndexBuffer;
 
     public RemixMeshSurface(RemixMaterial material) {
         this.material = material;
     }
 
-    /** Raw memory path (terrain): sets pre-built native vertex buffer. */
-    public RemixMeshSurface setVertexData(ByteBuffer buf, int count) {
+    /**
+     * Raw memory path (terrain): sets pre-built native vertex buffer. The surface
+     * takes ownership; replacing a buffer releases the previous pooled one.
+     */
+    public synchronized RemixMeshSurface setVertexData(ByteBuffer buf, int count) {
+        checkCount(count, "vertex");
+        if (vertexData != null && vertexData != buf) {
+            DirectBufferPool.release(vertexData);
+        }
         this.vertexData = buf;
         this.vertexCount = count;
         return this;
     }
 
-    /** Raw memory path (terrain): sets pre-built native index buffer. */
-    public RemixMeshSurface setIndexData(ByteBuffer buf, int count) {
+    /** Raw memory path (terrain): sets pre-built native index buffer; see {@link #setVertexData}. */
+    public synchronized RemixMeshSurface setIndexData(ByteBuffer buf, int count) {
+        checkCount(count, "index");
+        if (indexData != null && indexData != buf) {
+            DirectBufferPool.release(indexData);
+        }
         this.indexData = buf;
         this.indexCount = count;
         return this;
+    }
+
+    private static void checkCount(int count, String what) {
+        if (count < 0) {
+            throw new IllegalArgumentException(what + " count must not be negative: " + count);
+        }
     }
 
     /** Sets the {@link MeshInfoSurfaceTriangles} flag bits for this surface. */
@@ -65,13 +85,16 @@ public class RemixMeshSurface {
 
     /** Structured path (entities): sets HardcodedVertex array. */
     public RemixMeshSurface setVertices(HardcodedVertex[] vertices) {
-        this.structuredVertices = vertices;
-        this.structuredVertexCount = vertices.length;
-        return this;
+        return setVertices(vertices, vertices == null ? 0 : vertices.length);
     }
 
     /** Structured path with a valid prefix of a reusable vertex array. */
-    public RemixMeshSurface setVertices(HardcodedVertex[] vertices, int count) {
+    public synchronized RemixMeshSurface setVertices(HardcodedVertex[] vertices, int count) {
+        if (vertices == null) throw new NullPointerException("vertices");
+        if (count < 0 || count > vertices.length) {
+            throw new IllegalArgumentException("vertex count " + count
+                    + " outside array of length " + vertices.length);
+        }
         this.structuredVertices = vertices;
         this.structuredVertexCount = count;
         return this;
@@ -79,13 +102,16 @@ public class RemixMeshSurface {
 
     /** Structured path (entities): sets index array. */
     public RemixMeshSurface setIndices(int[] indices) {
-        this.structuredIndices = indices;
-        this.structuredIndexCount = indices.length;
-        return this;
+        return setIndices(indices, indices == null ? 0 : indices.length);
     }
 
     /** Structured path with a valid prefix of a reusable index array. */
-    public RemixMeshSurface setIndices(int[] indices, int count) {
+    public synchronized RemixMeshSurface setIndices(int[] indices, int count) {
+        if (indices == null) throw new NullPointerException("indices");
+        if (count < 0 || count > indices.length) {
+            throw new IllegalArgumentException("index count " + count
+                    + " outside array of length " + indices.length);
+        }
         this.structuredIndices = indices;
         this.structuredIndexCount = count;
         return this;
@@ -111,65 +137,130 @@ public class RemixMeshSurface {
     }
 
     /** Builds the index buffer for {@code count} indices from a reusable array; the surface owns the buffer. */
-    public RemixMeshSurface setIndexDataFrom(int[] indices, int count) {
-        ByteBuffer iBuf = DirectBufferPool.acquire(count * Integer.BYTES);
-        for (int i = 0; i < count; i++) {
-            iBuf.putInt(indices[i]);
+    public synchronized RemixMeshSurface setIndexDataFrom(int[] indices, int count) {
+        if (indices == null) throw new NullPointerException("indices");
+        if (count < 0 || count > indices.length) {
+            throw new IllegalArgumentException("index count " + count
+                    + " outside array of length " + indices.length);
+        }
+        ByteBuffer iBuf = DirectBufferPool.acquire(Math.multiplyExact(count, Integer.BYTES));
+        try {
+            for (int i = 0; i < count; i++) {
+                iBuf.putInt(indices[i]);
+            }
+        } catch (RuntimeException e) {
+            DirectBufferPool.release(iBuf);
+            throw e;
         }
         iBuf.flip();
+        if (indexData != null && indexData != iBuf) {
+            DirectBufferPool.release(indexData);
+        }
         this.indexData = iBuf;
         this.indexCount = count;
         return this;
     }
 
     /** Tracks additional ByteBuffer allocations for lifecycle management. */
-    public RemixMeshSurface addNativeBuffer(ByteBuffer buf) {
+    public synchronized RemixMeshSurface addNativeBuffer(ByteBuffer buf) {
         extraNativeBuffers.add(buf);
         return this;
     }
 
     public RemixMaterial getMaterial() { return material; }
 
-    /** Converts to the JNI bridge structure for mesh creation. Package-private. */
-    MeshInfoSurfaceTriangles toNative() {
+    /**
+     * Converts to the JNI bridge structure for mesh creation. Package-private.
+     * Idempotent in ownership: converting again (a create retry after a failure)
+     * releases the buffers the previous conversion built instead of appending
+     * another set to be released twice. The structured arrays are re-read each
+     * time, so in-place edits between conversions are picked up.
+     */
+    synchronized MeshInfoSurfaceTriangles toNative() {
+        // A deleted or never-created material reports handle 0.
+        long materialHandle = material == null ? 0 : material.getHandle();
+        if (materialHandle <= 0) {
+            throw new IllegalStateException("Cannot create mesh surface without a live material");
+        }
         MeshInfoSurfaceTriangles surf = new MeshInfoSurfaceTriangles();
 
         if (structuredVertices != null) {
-            int stride = HardcodedVertex.STRIDE;
-            ByteBuffer vBuf = DirectBufferPool.acquire(structuredVertexCount * stride);
-            for (int i = 0; i < structuredVertexCount; i++) {
-                structuredVertices[i].writeTo(vBuf);
+            checkCount(structuredVertexCount, "vertex");
+            if (structuredVertexCount > structuredVertices.length) {
+                throw new IllegalArgumentException("vertex count " + structuredVertexCount
+                        + " outside array of length " + structuredVertices.length);
+            }
+            ByteBuffer vBuf = DirectBufferPool.acquire(
+                    Math.multiplyExact(structuredVertexCount, HardcodedVertex.STRIDE));
+            try {
+                for (int i = 0; i < structuredVertexCount; i++) {
+                    structuredVertices[i].writeTo(vBuf);
+                }
+            } catch (RuntimeException e) {
+                DirectBufferPool.release(vBuf);
+                throw e;
             }
             vBuf.flip();
+            replaceConvertedVertexBuffer(vBuf);
             surf.vertexBuffer = vBuf;
             surf.vertexCount = structuredVertexCount;
-            extraNativeBuffers.add(vBuf);
         } else if (vertexData != null) {
+            checkCount(vertexCount, "vertex");
             surf.vertexBuffer = vertexData;
             surf.vertexCount = vertexCount;
         }
 
         if (structuredIndices != null) {
-            ByteBuffer iBuf = DirectBufferPool.acquire(structuredIndexCount * 4);
-            for (int i = 0; i < structuredIndexCount; i++) {
-                iBuf.putInt(structuredIndices[i]);
+            checkCount(structuredIndexCount, "index");
+            if (structuredIndexCount > structuredIndices.length) {
+                throw new IllegalArgumentException("index count " + structuredIndexCount
+                        + " outside array of length " + structuredIndices.length);
+            }
+            ByteBuffer iBuf = DirectBufferPool.acquire(
+                    Math.multiplyExact(structuredIndexCount, Integer.BYTES));
+            try {
+                for (int i = 0; i < structuredIndexCount; i++) {
+                    iBuf.putInt(structuredIndices[i]);
+                }
+            } catch (RuntimeException e) {
+                DirectBufferPool.release(iBuf);
+                throw e;
             }
             iBuf.flip();
+            replaceConvertedIndexBuffer(iBuf);
             surf.indexBuffer = iBuf;
             surf.indexCount = structuredIndexCount;
-            extraNativeBuffers.add(iBuf);
         } else if (indexData != null) {
+            checkCount(indexCount, "index");
             surf.indexBuffer = indexData;
             surf.indexCount = indexCount;
         }
 
-        surf.material = material.getHandle();
+        surf.material = materialHandle;
         surf.flags = flags;
         return surf;
     }
 
+    private void replaceConvertedVertexBuffer(ByteBuffer buf) {
+        if (convertedVertexBuffer != null && convertedVertexBuffer != buf) {
+            extraNativeBuffers.remove(convertedVertexBuffer);
+            DirectBufferPool.release(convertedVertexBuffer);
+        }
+        convertedVertexBuffer = buf;
+        if (!extraNativeBuffers.contains(buf)) extraNativeBuffers.add(buf);
+    }
+
+    private void replaceConvertedIndexBuffer(ByteBuffer buf) {
+        if (convertedIndexBuffer != null && convertedIndexBuffer != buf) {
+            extraNativeBuffers.remove(convertedIndexBuffer);
+            DirectBufferPool.release(convertedIndexBuffer);
+        }
+        convertedIndexBuffer = buf;
+        if (!extraNativeBuffers.contains(buf)) extraNativeBuffers.add(buf);
+    }
+
     /** Collects all native ByteBuffer objects for lifecycle management by RemixMesh. */
-    List<ByteBuffer> collectNativeBuffers() {
+    synchronized List<ByteBuffer> collectNativeBuffers() {
         List<ByteBuffer> buffers = new ArrayList<>();
         if (vertexData != null) buffers.add(vertexData);
         if (indexData != null) buffers.add(indexData);
@@ -177,7 +268,7 @@ public class RemixMeshSurface {
         return buffers;
     }
 
-    long estimatedNativeBytes() {
+    synchronized long estimatedNativeBytes() {
         long bytes = structuredVertices != null
                 ? (long) structuredVertexCount * HardcodedVertex.STRIDE
                 : (long) vertexCount * HardcodedVertex.STRIDE;
@@ -187,13 +278,15 @@ public class RemixMeshSurface {
         return bytes;
     }
 
-    /** Releases all data references, returning pooled direct buffers. */
-    public void disposeData() {
+    /** Releases all data references, returning pooled direct buffers. Idempotent. */
+    public synchronized void disposeData() {
         DirectBufferPool.release(vertexData);
         DirectBufferPool.release(indexData);
         for (ByteBuffer b : extraNativeBuffers) DirectBufferPool.release(b);
         vertexData = null;
         indexData = null;
+        convertedVertexBuffer = null;
+        convertedIndexBuffer = null;
         structuredVertices = null;
         structuredVertexCount = 0;
         structuredIndices = null;

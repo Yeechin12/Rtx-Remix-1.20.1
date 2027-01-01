@@ -67,18 +67,34 @@ public class InstanceInfoBlendEXT {
     public int writeMask = 0xF;
     public int isVertexColorBakedLighting = 0;
 
-    /** Cached C-heap pointer for this extension. */
-    public long nativePtr;
+    /**
+     * Cached C-heap pointer for this extension: the first live allocation
+     * made through {@link #allocNative(long)}, kept so {@link #freeNative()}
+     * can release it. Later allocations are independent handles owned by
+     * their callers and are not cached here, because one blend object is
+     * routinely shared (for example the static atlas blends) and each owner
+     * must be able to free its own copy without freeing anyone else's.
+     */
+    public volatile long nativePtr;
 
     public InstanceInfoBlendEXT() {}
 
     /**
-     * Allocates a C-heap copy of this extension and returns the pointer.
+     * Allocates a fresh C-heap copy of this extension and returns the
+     * pointer. Every call returns an independent handle: it never frees or
+     * overwrites a copy another owner is still using. The first live copy
+     * is also cached in {@link #nativePtr} for {@link #freeNative()}; the
+     * caller owns every returned handle and must release it with
+     * {@code RemixBridge.freeExt} (on the chain head) or, for the cached
+     * copy, {@link #freeNative()}. After freeing a returned handle through
+     * {@code freeExt} directly, call {@link #forgetNative(long)} so the
+     * cache cannot later double-free it.
+     *
      * @param chainNext pNext to chain after this extension (0 = none)
-     * @return C-heap pointer to the allocated struct
+     * @return C-heap pointer to the allocated struct, or 0 on failure
      */
-    public long allocNative(long chainNext) {
-        nativePtr = RemixBridge.allocBlendExt(
+    public synchronized long allocNative(long chainNext) {
+        long ptr = RemixBridge.allocBlendExt(
                 alphaTestEnabled != 0, alphaTestReferenceValue & 0xFF, alphaTestCompareOp,
                 alphaBlendEnabled != 0,
                 srcColorBlendFactor, dstColorBlendFactor, colorBlendOp,
@@ -88,10 +104,29 @@ public class InstanceInfoBlendEXT {
                 srcAlphaBlendFactor, dstAlphaBlendFactor, alphaBlendOp,
                 writeMask, isVertexColorBakedLighting != 0,
                 chainNext);
-        return nativePtr;
+        if (ptr != 0 && nativePtr == 0) {
+            nativePtr = ptr;
+        }
+        return ptr;
     }
 
-    public void freeNative() {
+    /**
+     * Drops {@code ptr} from the {@link #nativePtr} cache without freeing
+     * it, for callers that released the handle through
+     * {@code RemixBridge.freeExt} themselves.
+     */
+    public synchronized void forgetNative(long ptr) {
+        if (nativePtr == ptr) {
+            nativePtr = 0;
+        }
+    }
+
+    /**
+     * Frees the cached copy, if any. Only valid when that copy was
+     * allocated with {@code chainNext == 0} or the caller owns the whole
+     * chain behind it, because {@code freeExt} releases the chain.
+     */
+    public synchronized void freeNative() {
         if (nativePtr != 0) {
             RemixBridge.freeExt(nativePtr);
             nativePtr = 0;

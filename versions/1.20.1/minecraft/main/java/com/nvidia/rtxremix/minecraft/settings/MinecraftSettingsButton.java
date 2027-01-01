@@ -76,6 +76,7 @@ public final class MinecraftSettingsButton {
     /** Later Minecraft versions have {@code AbstractWidget.setRectangle}; 1.20.1 sets the four values singly. */
     private static void place(AbstractWidget widget, int width, int height, int x, int y) {
         widget.setWidth(width);
+        widget.setHeight(height);
         widget.setX(x);
         widget.setY(y);
     }

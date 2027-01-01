@@ -62,6 +62,12 @@ public abstract class RemixAssetBase {
     protected DeletionReason deletionFlag = DeletionReason.NOT_DELETED;
     protected boolean dataDisposed;
     protected RemixAPI api;
+    /**
+     * Set when a create attempt consumed (or partly consumed) the creation data, so the same
+     * object can never be created again; a fresh asset must be built instead. A create that
+     * failed before disposing its data leaves this clear and may be retried.
+     */
+    private boolean createDataConsumed;
 
     private final AtomicInteger cleanerDeletionOrdinal = new AtomicInteger(DeletionReason.NOT_DELETED.ordinal());
     private final AtomicLong cleanerHandleRef = new AtomicLong();
@@ -110,28 +116,56 @@ public abstract class RemixAssetBase {
                 throw new IllegalStateException(typeName() + " already created (hash=0x"
                         + Long.toHexString(this.hash) + ")");
             }
+            if (deletionFlag != DeletionReason.NOT_DELETED) {
+                throw new IllegalStateException(typeName() + " already destroyed (hash=0x"
+                        + Long.toHexString(this.hash) + "); build a new asset instead of recreating it");
+            }
+            if (createDataConsumed) {
+                throw new IllegalStateException(typeName()
+                        + " creation data was consumed by an earlier failed create (hash=0x"
+                        + Long.toHexString(this.hash) + "); build a new asset instead of retrying");
+            }
             this.api = api;
             this.hash = hash;
-            this.handle = doCreate(api, hash);
-            cleanerHandleRef.set(this.handle);
-            if (disposeData) {
-                doDisposeData();
-                dataDisposed = true;
-            }
-        } catch (RuntimeException e) {
-            this.handle = 0;
-            cleanerHandleRef.set(0);
-            if (disposeData && !dataDisposed) {
-                try {
+            boolean handleCreated = false;
+            try {
+                this.handle = doCreate(api, hash);
+                handleCreated = true;
+                cleanerHandleRef.set(this.handle);
+                if (disposeData) {
+                    // Mark before disposing: a dispose that fails part-way has still
+                    // consumed some of the data, so this object is not retryable.
+                    createDataConsumed = true;
                     doDisposeData();
                     dataDisposed = true;
-                } catch (RuntimeException cleanupError) {
-                    e.addSuppressed(cleanupError);
-                    LOGGER.warn("Failed to dispose {} creation data after create failure",
-                            typeName(), cleanupError);
                 }
+            } catch (RuntimeException e) {
+                if (handleCreated && this.handle != 0) {
+                    // doCreate succeeded but a later step failed: destroy the native
+                    // handle instead of dropping it on the floor.
+                    try {
+                        doDestroy(api, this.handle);
+                    } catch (RuntimeException destroyError) {
+                        e.addSuppressed(destroyError);
+                        LOGGER.warn("Failed to destroy {} handle after create failure; "
+                                + "the native handle may leak", typeName(), destroyError);
+                    }
+                }
+                this.handle = 0;
+                cleanerHandleRef.set(0);
+                if (disposeData && !dataDisposed) {
+                    createDataConsumed = true;
+                    try {
+                        doDisposeData();
+                        dataDisposed = true;
+                    } catch (RuntimeException cleanupError) {
+                        e.addSuppressed(cleanupError);
+                        LOGGER.warn("Failed to dispose {} creation data after create failure",
+                                typeName(), cleanupError);
+                    }
+                }
+                throw e;
             }
-            throw e;
         } finally {
             rwLock.writeLock().unlock();
         }
@@ -145,6 +179,15 @@ public abstract class RemixAssetBase {
         rwLock.writeLock().lock();
         try {
             if (deletionFlag != DeletionReason.NOT_DELETED) {
+                if (!dataDisposed) {
+                    // An earlier destroy got the native handle deleted but failed while
+                    // disposing the creation data; let this call finish that disposal
+                    // instead of leaking the buffers. Subclass disposals are idempotent
+                    // (fields are nulled/cleared as they release), so re-running is safe.
+                    doDisposeData();
+                    dataDisposed = true;
+                    return;
+                }
                 LOGGER.warn("Thread '{}' tried to destroy already-deleted {}(hash=0x{}, reason={})",
                         Thread.currentThread().getName(), typeName(),
                         Long.toHexString(hash), deletionFlag);
@@ -242,7 +285,9 @@ public abstract class RemixAssetBase {
     public boolean isAlive() {
         rwLock.readLock().lock();
         try {
-            return handle != 0 && deletionFlag == DeletionReason.NOT_DELETED;
+            // Positive handles only: RemixInstance parks a culled instance at
+            // INACTIVE_HANDLE (-1), which is created but not alive in the scene.
+            return handle > 0 && deletionFlag == DeletionReason.NOT_DELETED;
         } finally {
             rwLock.readLock().unlock();
         }
@@ -273,6 +318,16 @@ public abstract class RemixAssetBase {
         rwLock.readLock().lock();
         try {
             return deletionFlag;
+        } finally {
+            rwLock.readLock().unlock();
+        }
+    }
+
+    /** Whether the creation data has been disposed. Package-private for store sweeps. */
+    boolean isDataDisposed() {
+        rwLock.readLock().lock();
+        try {
+            return dataDisposed;
         } finally {
             rwLock.readLock().unlock();
         }

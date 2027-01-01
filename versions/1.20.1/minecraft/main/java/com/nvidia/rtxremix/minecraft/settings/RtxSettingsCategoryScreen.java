@@ -102,6 +102,7 @@ final class RtxSettingsCategoryScreen extends RtxOptionsSubScreen {
     private void confirmReset() {
         this.minecraft.setScreen(new ConfirmScreen(confirmed -> {
             if (confirmed) {
+                DeferredSettings.clear();
                 resetCurrentScreen();
                 if (saveSettings != null) {
                     saveSettings.run();

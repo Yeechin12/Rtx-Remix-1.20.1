@@ -9,6 +9,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Id-indexed registry of curated settings; the list/map structure is immutable after construction.
@@ -16,6 +18,8 @@ import java.util.Map;
  * Iteration order = insertion order.
  */
 public final class RtxSettings {
+
+    private static final Logger LOGGER = LoggerFactory.getLogger(RtxSettings.class);
 
     private final List<RtxSetting<?>> all;
     private final Map<String, RtxSetting<?>> byId;
@@ -61,15 +65,24 @@ public final class RtxSettings {
 
     public void resetAll() {
         for (RtxSetting<?> s : all) {
-            s.reset();
+            resetOne(s);
         }
     }
 
     void resetGroup(SettingGroup group) {
         for (RtxSetting<?> setting : all) {
             if (setting.group() == group) {
-                setting.reset();
+                resetOne(setting);
             }
+        }
+    }
+
+    /** One failing applier must not leave the remaining settings un-reset. */
+    private static void resetOne(RtxSetting<?> setting) {
+        try {
+            setting.reset();
+        } catch (RuntimeException e) {
+            LOGGER.warn("Failed to reset RTX setting '{}'", setting.id(), e);
         }
     }
 

@@ -4,6 +4,7 @@
  */
 package com.nvidia.rtxremix.minecraft.settings;
 
+import com.nvidia.rtxremix.minecraft.MinecraftRuntime;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
@@ -25,6 +26,15 @@ final class DeferredSettings {
         PENDING.put(settingId, commit);
     }
 
+    /**
+     * Drops every pending change without applying it. Reset and Reset all call this first: a slider value
+     * queued before the reset (keyboard adjustment produces no mouse release to flush it) must not be
+     * applied over the reset values by the next flush.
+     */
+    static void clear() {
+        PENDING.clear();
+    }
+
     /** Applies every pending change, in the order the settings first became pending. */
     static void flush() {
         if (PENDING.isEmpty()) {
@@ -33,7 +43,12 @@ final class DeferredSettings {
         Runnable[] commits = PENDING.values().toArray(new Runnable[0]);
         PENDING.clear();
         for (Runnable commit : commits) {
-            commit.run();
+            try {
+                commit.run();
+            } catch (Throwable t) {
+                // One failing commit must not discard the rest of the pending changes with it.
+                MinecraftRuntime.LOGGER.warn("Deferred setting failed to apply", t);
+            }
         }
     }
 }

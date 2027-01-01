@@ -800,32 +800,61 @@ public class ChunkManager {
     }
 
     public void clear() {
-        columnPublication.clear();
-        lightReconciler.retire(terrain.clearForRetirement());
-        lightReconciler.clear();
-        currentWorldEpoch = Long.MIN_VALUE;
-        for (int i = pendingCaptureIndex; i < pending.size(); i++) {
-            pending.get(i).data().release();
+        RuntimeException failure = null;
+        failure = runStep(failure, columnPublication::clear);
+        failure = runStep(failure,
+                () -> lightReconciler.retire(terrain.clearForRetirement()));
+        failure = runStep(failure, lightReconciler::clear);
+        try {
+            for (int i = pendingCaptureIndex; i < pending.size(); i++) {
+                BlockDataQueue.QueuedCapture capture = pending.get(i);
+                failure = runStep(failure, () -> capture.data().release());
+            }
+            failure = runStep(failure, BlockDataQueue::clear);
+            failure = runStep(failure, SectionLeftRenderSetQueue::clear);
+        } finally {
+            currentWorldEpoch = Long.MIN_VALUE;
+            pending.clear();
+            pendingCaptureIndex = 0;
+            chunkUnloadEvents.clear();
+            pendingColumnUnloads.clear();
+            framesSinceAudit = 0;
+            terrainFrame = 0;
+            zombieAuditColumns = null;
+            zombieAuditCursor = 0;
+            zombieAuditRemoved = 0;
+            lastTerrainDiagnostics = TerrainDiagnostics.EMPTY;
         }
-        pending.clear();
-        pendingCaptureIndex = 0;
-        BlockDataQueue.clear();
-        SectionLeftRenderSetQueue.clear();
-        chunkUnloadEvents.clear();
-        pendingColumnUnloads.clear();
-        framesSinceAudit = 0;
-        terrainFrame = 0;
-        zombieAuditColumns = null;
-        zombieAuditCursor = 0;
-        zombieAuditRemoved = 0;
-        lastTerrainDiagnostics = TerrainDiagnostics.EMPTY;
         // Recompute on the next frame rather than holding the cleared gauges.
         LOGGER.info("ChunkManager cleared");
+        if (failure != null) {
+            throw failure;
+        }
     }
 
+    /**
+     * Clears world state first, then stops and awaits the mesh-build
+     * workers; shutdown runs even when clear fails.
+     */
     public void destroy() {
-        clear();
-        columnPublication.shutdown();
+        RuntimeException failure = null;
+        failure = runStep(failure, this::clear);
+        failure = runStep(failure, columnPublication::shutdown);
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static RuntimeException runStep(RuntimeException failure, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException exception) {
+            if (failure == null) {
+                return exception;
+            }
+            failure.addSuppressed(exception);
+        }
+        return failure;
     }
 
     /**

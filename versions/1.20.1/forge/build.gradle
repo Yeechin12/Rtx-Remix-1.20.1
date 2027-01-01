@@ -75,31 +75,50 @@ mixin {
 // find it in libs/ or extract the nested jar from a Create jar passed with
 // -PcreateJar=<path to create-1.20.1-*.jar>.
 def flywheelApiJar = file('libs/flywheel-forge-1.20.1-1.0.5.jar')
+def createJarPath = providers.gradleProperty('createJar').orNull
 tasks.register('extractFlywheelApiJar') {
+    // With -PcreateJar the Create jar is a declared input, so swapping it
+    // re-extracts instead of silently keeping a stale Flywheel jar. Without
+    // it, a jar placed in libs/ by hand is accepted as-is (and required).
+    if (createJarPath != null) {
+        inputs.file(file(createJarPath))
+    }
     outputs.file(flywheelApiJar)
-    onlyIf { !flywheelApiJar.exists() }
     doLast {
-        def createJar = providers.gradleProperty('createJar').map { file(it) }.orNull
-        if (createJar == null || !createJar.exists()) {
-            throw new GradleException(
-                    "Missing ${flywheelApiJar}. Either place Flywheel's jar there or pass " +
-                    "-PcreateJar=<path to create-1.20.1-6.0.8.jar> so the nested " +
-                    "META-INF/jarjar/flywheel-forge-*.jar can be extracted from it.")
-        }
-        flywheelApiJar.parentFile.mkdirs()
-        def zip = new java.util.zip.ZipFile(createJar)
-        try {
-            def entry = zip.entries().find {
-                it.name.startsWith('META-INF/jarjar/flywheel-forge-') && it.name.endsWith('.jar')
+        if (createJarPath == null) {
+            if (!flywheelApiJar.exists()) {
+                throw new GradleException(
+                        "Missing ${flywheelApiJar}. Either place Flywheel's jar there or pass " +
+                        "-PcreateJar=<path to create-1.20.1-6.0.8.jar> so the nested " +
+                        "META-INF/jarjar/flywheel-forge-*.jar can be extracted from it.")
             }
-            if (entry == null) {
-                throw new GradleException("No nested Flywheel jar found inside ${createJar}")
+        } else {
+            def createJar = file(createJarPath)
+            if (!createJar.exists()) {
+                throw new GradleException(
+                        "-PcreateJar points at ${createJar}, which does not exist")
             }
-            zip.getInputStream(entry).withStream { input ->
-                flywheelApiJar.withOutputStream { output -> output << input }
+            flywheelApiJar.parentFile.mkdirs()
+            def zip = new java.util.zip.ZipFile(createJar)
+            try {
+                def entry = zip.entries().find {
+                    it.name.startsWith('META-INF/jarjar/flywheel-forge-') && it.name.endsWith('.jar')
+                }
+                if (entry == null) {
+                    throw new GradleException("No nested Flywheel jar found inside ${createJar}")
+                }
+                if (!entry.name.endsWith('-1.0.5.jar')) {
+                    throw new GradleException(
+                            "Nested Flywheel jar in ${createJar} is ${entry.name}, " +
+                            'but this module compiles against Flywheel 1.0.5; ' +
+                            'pass a Create jar that bundles 1.0.5')
+                }
+                zip.getInputStream(entry).withStream { input ->
+                    flywheelApiJar.withOutputStream { output -> output << input }
+                }
+            } finally {
+                zip.close()
             }
-        } finally {
-            zip.close()
         }
     }
 }
@@ -253,6 +272,63 @@ verifyPackageJarTask.configure {
                 throw new GradleException(
                         "${className} carries no SRG selectors; " +
                         'the production artifact appears not reobfuscated')
+            }
+            // The SRG access transformer and its Mojmap source are synced by
+            // hand; a drifted entry count means one side was edited alone
+            // and production would fail with IllegalAccessError.
+            def countAtEntries = { File atFile ->
+                int count = 0
+                atFile.eachLine('UTF-8') { line ->
+                    String trimmed = line.trim()
+                    if (!trimmed.isEmpty() && !trimmed.startsWith('#')) {
+                        count++
+                    }
+                }
+                count
+            }
+            File atSrg = project.file(
+                    'src/main/resources/META-INF/accesstransformer.cfg')
+            File atMojmap = project.file(
+                    'src/main/resources/META-INF/accesstransformer.mojmap.cfg')
+            int atSrgCount = countAtEntries(atSrg)
+            int atMojmapCount = countAtEntries(atMojmap)
+            if (atSrgCount != atMojmapCount) {
+                throw new GradleException(
+                        "Access transformer entry counts differ: " +
+                        "accesstransformer.cfg has ${atSrgCount}, " +
+                        "accesstransformer.mojmap.cfg has ${atMojmapCount}")
+            }
+            // displayTest keeps the mod out of the version-match check, so a
+            // client can join servers that do not run it.
+            def modsTomlEntry = zip.getEntry('META-INF/mods.toml')
+            if (modsTomlEntry == null) {
+                throw new GradleException('Forge package is missing META-INF/mods.toml')
+            }
+            String modsToml = zip.getInputStream(modsTomlEntry).getText('UTF-8')
+            if (!modsToml.contains('displayTest') ||
+                    !modsToml.contains('IGNORE_ALL_VERSION')) {
+                throw new GradleException(
+                        'META-INF/mods.toml must set displayTest="IGNORE_ALL_VERSION"')
+            }
+            // Every class the Forge mixin config lists must be in the jar;
+            // a missing one is a startup crash under required/defaultRequire.
+            def forgeConfigEntry = zip.getEntry('rtx-remix-renderer.forge.mixins.json')
+            String forgeConfig = zip.getInputStream(forgeConfigEntry).getText('UTF-8')
+            def parsedConfig = new groovy.json.JsonSlurper().parseText(forgeConfig)
+            String mixinPackage = parsedConfig['package']
+            ['mixins', 'client', 'server'].each { section ->
+                def names = parsedConfig[section]
+                if (names != null) {
+                    names.each { name ->
+                        String classPath = mixinPackage.replace('.', '/') + '/' +
+                                name.replace('.', '/') + '.class'
+                        if (!entries.contains(classPath)) {
+                            throw new GradleException(
+                                    "Forge package is missing mixin class ${classPath} " +
+                                    'listed in rtx-remix-renderer.forge.mixins.json')
+                        }
+                    }
+                }
             }
         } finally {
             zip.close()

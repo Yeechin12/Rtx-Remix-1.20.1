@@ -20,28 +20,24 @@ public final class FlywheelCompat {
     private static final String DRAW_MANAGER_CLASS =
             "dev.engine_room.flywheel.backend.engine.instancing.InstancedDrawManager";
 
-    private static boolean initialized;
-    private static boolean available;
+    private static volatile boolean initialized;
 
     private FlywheelCompat() {}
 
     /** Called once during client bootstrap. Never throws. */
-    public static void bootstrap() {
+    public static synchronized void bootstrap() {
         if (initialized) return;
         initialized = true;
         try {
             ClassLoader loader = FlywheelCompat.class.getClassLoader();
             Class.forName(ENGINE_CLASS, false, loader);
             Class.forName(DRAW_MANAGER_CLASS, false, loader);
-            available = true;
-            LOGGER.info("Flywheel detected: Create/Flywheel instanced visuals are mirrored into the Remix scene");
+            // Presence only: whether the bridge hooks actually applied (and the
+            // Flywheel version is compatible) is confirmed by the bridge's own
+            // one-time hook diagnostics, not by this probe.
+            LOGGER.info("Flywheel detected: bridge hooks will mirror Create/Flywheel instanced visuals if they apply");
         } catch (Throwable missing) {
-            available = false;
             LOGGER.info("Flywheel not installed: Flywheel visual bridge stays idle");
         }
-    }
-
-    public static boolean isAvailable() {
-        return available;
     }
 }

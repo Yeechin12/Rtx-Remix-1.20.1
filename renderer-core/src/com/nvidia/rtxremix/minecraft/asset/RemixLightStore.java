@@ -15,11 +15,15 @@ import com.nvidia.rtxremix.RemixAPI;
  */
 public class RemixLightStore extends RemixAssetStore<RemixLight> {
 
-    private static RemixLightStore INSTANCE;
+    private static volatile RemixLightStore INSTANCE;
 
     private RemixLightStore(RemixAPI api) { super(api); }
 
-    public static void init(RemixAPI api) { INSTANCE = new RemixLightStore(api); }
+    /** Replaces the singleton, destroying the previous store's assets first. */
+    public static synchronized void init(RemixAPI api) {
+        shutdown();
+        INSTANCE = new RemixLightStore(api);
+    }
 
     public static RemixLightStore get() { return INSTANCE; }
 
@@ -31,10 +35,10 @@ public class RemixLightStore extends RemixAssetStore<RemixLight> {
         light.update(api, newInfo);
     }
 
-    public static void shutdown() {
-        if (INSTANCE == null) return;
-        INSTANCE.destroyAll();
+    public static synchronized void shutdown() {
+        RemixAssetStore<?> previous = INSTANCE;
         INSTANCE = null;
+        if (previous != null) previous.destroyAll();
     }
 
     @Override

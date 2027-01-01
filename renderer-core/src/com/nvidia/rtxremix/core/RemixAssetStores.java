@@ -30,7 +30,11 @@ public final class RemixAssetStores implements AutoCloseable {
             RemixLightStore.init(remixApi);
             return new RemixAssetStores();
         } catch (RuntimeException exception) {
-            shutdownStores();
+            try {
+                shutdownStores();
+            } catch (RuntimeException shutdownFailure) {
+                exception.addSuppressed(shutdownFailure);
+            }
             throw exception;
         }
     }
@@ -39,11 +43,25 @@ public final class RemixAssetStores implements AutoCloseable {
         if (closed) {
             return;
         }
-        if (RemixMeshStore.get() != null) RemixMeshStore.get().gc();
-        if (RemixInstanceStore.get() != null) RemixInstanceStore.get().gc();
-        if (RemixTextureStore.get() != null) RemixTextureStore.get().gc();
-        if (RemixMaterialStore.get() != null) RemixMaterialStore.get().gc();
-        if (RemixLightStore.get() != null) RemixLightStore.get().gc();
+        RuntimeException failure = null;
+        failure = runStep(failure, () -> {
+            if (RemixMeshStore.get() != null) RemixMeshStore.get().gc();
+        });
+        failure = runStep(failure, () -> {
+            if (RemixInstanceStore.get() != null) RemixInstanceStore.get().gc();
+        });
+        failure = runStep(failure, () -> {
+            if (RemixTextureStore.get() != null) RemixTextureStore.get().gc();
+        });
+        failure = runStep(failure, () -> {
+            if (RemixMaterialStore.get() != null) RemixMaterialStore.get().gc();
+        });
+        failure = runStep(failure, () -> {
+            if (RemixLightStore.get() != null) RemixLightStore.get().gc();
+        });
+        if (failure != null) {
+            throw failure;
+        }
     }
 
     @Override
@@ -51,15 +69,33 @@ public final class RemixAssetStores implements AutoCloseable {
         if (closed) {
             return;
         }
-        closed = true;
+        // Only mark closed once every store shut down, so a failed close
+        // can be retried; each store is attempted regardless of the others.
         shutdownStores();
+        closed = true;
     }
 
     private static void shutdownStores() {
-        RemixInstanceStore.shutdown();
-        RemixMeshStore.shutdown();
-        RemixLightStore.shutdown();
-        RemixMaterialStore.shutdown();
-        RemixTextureStore.shutdown();
+        RuntimeException failure = null;
+        failure = runStep(failure, RemixInstanceStore::shutdown);
+        failure = runStep(failure, RemixMeshStore::shutdown);
+        failure = runStep(failure, RemixLightStore::shutdown);
+        failure = runStep(failure, RemixMaterialStore::shutdown);
+        failure = runStep(failure, RemixTextureStore::shutdown);
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static RuntimeException runStep(RuntimeException failure, Runnable step) {
+        try {
+            step.run();
+        } catch (RuntimeException exception) {
+            if (failure == null) {
+                return exception;
+            }
+            failure.addSuppressed(exception);
+        }
+        return failure;
     }
 }

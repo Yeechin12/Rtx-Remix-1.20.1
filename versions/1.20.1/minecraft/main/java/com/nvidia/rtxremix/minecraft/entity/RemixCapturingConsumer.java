@@ -1476,6 +1476,9 @@ public class RemixCapturingConsumer implements VertexConsumer, CapturedEntityGeo
         parts = 0;
         partOpen = false;
         vertexCount = 0;
+        // A path that set a default colour and never unset it (a mod renderer, an exception mid-model)
+        // must not tint the next entity this pooled consumer is handed to.
+        hasDefaultColor = false;
         resetOpenVertexState();
         lastPoseValid = false;
     }

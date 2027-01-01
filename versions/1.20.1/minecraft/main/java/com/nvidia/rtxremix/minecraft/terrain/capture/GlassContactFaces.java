@@ -44,7 +44,11 @@ public final class GlassContactFaces {
     private GlassContactFaces() {}
 
     static boolean glassLike(BlockState state) {
-        String layer = BlockQuadEmitter.classifyBlockLayer(state);
+        return glassLikeLayer(BlockQuadEmitter.classifyBlockLayer(state));
+    }
+
+    /** glassLike for a caller that already classified the block: no second render-type lookup. */
+    static boolean glassLikeLayer(String layer) {
         return "glass".equals(layer) || "translucent".equals(layer);
     }
 
@@ -69,12 +73,15 @@ public final class GlassContactFaces {
      * side is an opaque full cube (a kept contact face) or, with separateGlass, another glass-like block.
      *
      * @param p four xyz vertices already offset by (lx, ly, lz)
+     * @param stateLayer classifyBlockLayer(state), already computed by the emitter for every block;
+     *                   judging by it here keeps the per-quad hot path free of render-type lookups and
+     *                   neighbour queries for the overwhelmingly common non-glass quad
      * @param pos the block being emitted, read only
      * @param scratch a mutable position this call may use
      */
     static void lift(float[] p, float lx, float ly, float lz, BlockGetter world, BlockState state,
-                     BlockPos pos, BlockPos.MutableBlockPos scratch) {
-        if (!LightFixState.enabled || state.canOcclude()) {
+                     String stateLayer, BlockPos pos, BlockPos.MutableBlockPos scratch) {
+        if (!LightFixState.enabled || state.canOcclude() || !glassLikeLayer(stateLayer)) {
             return;
         }
         for (int axis = 0; axis < 3; axis++) {
@@ -88,9 +95,8 @@ public final class GlassContactFaces {
                     pos.getY() + (axis == 1 ? dir : 0),
                     pos.getZ() + (axis == 2 ? dir : 0));
             BlockState neighbor = world.getBlockState(scratch);
-            if (glassLike(state)
-                    && ((neighbor.canOcclude() && neighbor.isSolidRender(world, scratch))
-                            || (separateGlass && glassLike(neighbor)))) {
+            if ((neighbor.canOcclude() && neighbor.isSolidRender(world, scratch))
+                    || (separateGlass && glassLike(neighbor))) {
                 ContactFaces.insetOntoBlockFace(p, axis, dir, blockMin, ContactFaces.INSET);
                 return;
             }
@@ -100,17 +106,15 @@ public final class GlassContactFaces {
     /**
      * Pulls a fluid face a hair off a glass-like neighbour, against its outward normal.
      *
-     * @param fluidPos world position of the fluid block
+     * @param neighbor the block the face touches, already read through the emitter's block-state cache
      * @param positions the four face vertices as the emitter holds them
-     * @param nx outward normal; the neighbour lies at fluidPos plus the normal rounded to whole blocks
+     * @param nx outward normal, pointing at the neighbour
      */
-    static void nudgeFluidFace(BlockGetter world, BlockPos fluidPos, BlockPos.MutableBlockPos scratch,
-                               float[] positions, float nx, float ny, float nz) {
+    static void nudgeFluidFace(BlockState neighbor, float[] positions, float nx, float ny, float nz) {
         if (!LightFixState.enabled || !nudgeWater) {
             return;
         }
-        scratch.set(fluidPos.getX() + Math.round(nx), fluidPos.getY() + Math.round(ny), fluidPos.getZ() + Math.round(nz));
-        if (!glassLike(world.getBlockState(scratch))) {
+        if (!glassLike(neighbor)) {
             return;
         }
         for (int i = 0; i < 4; i++) {

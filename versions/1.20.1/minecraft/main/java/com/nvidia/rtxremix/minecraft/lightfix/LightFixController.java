@@ -5,8 +5,13 @@ package com.nvidia.rtxremix.minecraft.lightfix;
 
 import com.nvidia.rtxremix.RemixBridge;
 import com.nvidia.rtxremix.minecraft.MinecraftRuntime;
+import com.nvidia.rtxremix.minecraft.RemixRenderer;
 import com.nvidia.rtxremix.minecraft.terrain.capture.GlassContactFaces;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
@@ -64,7 +69,23 @@ public final class LightFixController {
     private static volatile boolean optionApplied;
     private static volatile boolean rebuildPending;
     private static boolean scatterWarned;
-    private static String indirectAlphaDefault;
+    /**
+     * The user's own value of each runtime option this class overwrites, read just before the first write to
+     * that option and restored when the fix (or the sub-setting that needed the option) turns off. An option
+     * whose original could not be read is absent here; {@link #writtenOptions} then keeps a later read of our
+     * own written value from being mistaken for the user's, and turning off falls back to the shipped value.
+     * The noiseScale channel is not in either map: it is the switch itself, so off always writes the shipped 20.
+     */
+    private static final Map<String, String> originalOptions = new HashMap<>();
+    private static final Set<String> writtenOptions = new HashSet<>();
+    /** Consecutive failed option writes and the ticks to wait before the next try (see onClientTick). */
+    private static int writeFailures;
+    private static int retryCooldownTicks;
+    private static boolean writeWarned;
+    /** Ticks the terrain rebuild has waited for the option write; it does not wait forever. */
+    private static int rebuildWaitTicks;
+    private static boolean rebuildAgainOnApply;
+    private static final int REBUILD_WAIT_LIMIT_TICKS = 100;
     private static int verifyTicks;
     private static int driftRewrites;
     private static final int MAX_DRIFT_REWRITES = 3;
@@ -124,9 +145,13 @@ public final class LightFixController {
         fixEnabled = on;
         LightFixState.enabled = on;
         markDirty();
-        // The terrain is rebuilt only AFTER the runtime options are written (see onClientTick): instances created
+        // The terrain is rebuilt after the runtime options are written (see onClientTick): instances created
         // while the old options were live could keep the old shadow mask and fix state until captured again.
+        // A write that keeps failing does not hold the rebuild hostage, though: it runs after a bounded wait
+        // and once more if the write later succeeds.
         rebuildPending = true;
+        rebuildWaitTicks = 0;
+        rebuildAgainOnApply = false;
     }
 
     public static int getSaturation() {
@@ -302,8 +327,17 @@ public final class LightFixController {
 
     // ---- hotkeys and applying the options to the runtime ----
 
-    /** Called at the end of every client tick: hotkeys, then (re)writing the runtime options until they are accepted. */
+    /**
+     * Called at the end of every client tick: hotkeys, then (re)writing the runtime options until they are
+     * accepted. Nothing here touches the native bridge, flips a switch or promises ON/OFF while the renderer
+     * is not up (no runtime DLL, or it failed to initialise): the settings were never loaded then, so a hotkey
+     * flip could neither take effect nor be saved. Queued clicks are still drained so they do not fire later.
+     */
     public static void onClientTick(Minecraft client) {
+        if (!remixReady()) {
+            drainClicks();
+            return;
+        }
         while (toggleKey != null && toggleKey.consumeClick()) {
             if (hotkeys) {
                 setFixEnabled(!fixEnabled);
@@ -326,16 +360,50 @@ public final class LightFixController {
             }
         }
         verifyOptions();
-        // The Remix bridge is not up at client init, so keep trying each tick until the writes are accepted.
         if (!optionApplied) {
-            optionApplied = writeOptions();
-            if (optionApplied && rebuildPending) {
-                rebuildPending = false;
-                rebuildTerrain();
-            }
-            if (optionApplied) {
+            if (retryCooldownTicks > 0) {
+                retryCooldownTicks--;
+            } else if (writeOptions()) {
+                optionApplied = true;
+                writeFailures = 0;
+                writeWarned = false;
                 MinecraftRuntime.LOGGER.info("Light fix {}", fixEnabled ? "ON" : "OFF");
+                if (rebuildPending || rebuildAgainOnApply) {
+                    rebuildPending = false;
+                    rebuildAgainOnApply = false;
+                    rebuildTerrain();
+                }
+            } else {
+                // A runtime that rejects an option (one this version does not have, say) must not be rewritten
+                // every tick: back off exponentially to a retry every 16 seconds, and say so once.
+                writeFailures++;
+                retryCooldownTicks = Math.min(20 << Math.min(writeFailures - 1, 4), 320);
+                if (!writeWarned) {
+                    writeWarned = true;
+                    MinecraftRuntime.LOGGER.warn("Light fix: the runtime did not accept the options; "
+                            + "retrying with backoff. The terrain rebuild does not wait for them.");
+                }
             }
+        }
+        if (rebuildPending && !optionApplied && ++rebuildWaitTicks >= REBUILD_WAIT_LIMIT_TICKS) {
+            rebuildPending = false;
+            rebuildAgainOnApply = true;
+            rebuildTerrain();
+        }
+    }
+
+    /** Whether the Remix renderer is published and initialised, so native option writes can reach the runtime. */
+    private static boolean remixReady() {
+        RemixRenderer renderer = MinecraftRuntime.renderer();
+        return renderer != null && renderer.isInitialized();
+    }
+
+    private static void drainClicks() {
+        while (toggleKey != null && toggleKey.consumeClick()) {
+        }
+        while (undersideKey != null && undersideKey.consumeClick()) {
+        }
+        while (nudgeKey != null && nudgeKey.consumeClick()) {
         }
     }
 
@@ -345,10 +413,13 @@ public final class LightFixController {
         }
     }
 
-    /** A setting changed: write the options again and start a fresh drift budget. */
+    /** A setting changed: write the options again promptly, and start fresh drift and failure budgets. */
     private static void markDirty() {
         driftRewrites = 0;
         optionApplied = false;
+        writeFailures = 0;
+        retryCooldownTicks = 0;
+        writeWarned = false;
     }
 
     private static void rebuildTerrain() {
@@ -423,29 +494,64 @@ public final class LightFixController {
         optionApplied = false;
     }
 
+    /**
+     * Writes one runtime option. A non-null {@code desired} is the fix value; null restores the user's own
+     * value, read and cached just before this class first writes the option. Restoring an option this class
+     * never wrote is a no-op success, so starting with the fix off leaves the user's options untouched, and
+     * the original is only read when a write is actually about to replace it. If that read fails the fix
+     * value is still written, nothing is cached, and a later restore uses {@code shipped} instead.
+     *
+     * @return the native result code, 0 on success
+     */
+    private static int writeOption(String key, String desired, String shipped) {
+        if (desired == null && !writtenOptions.contains(key)) {
+            // Never written (or a write was rejected): the runtime still holds the user's value, and any
+            // original cached before a rejected write is stale by now, so forget it and re-read next time.
+            originalOptions.remove(key);
+            return 0;
+        }
+        if (!writtenOptions.contains(key) && !originalOptions.containsKey(key)) {
+            String current = readResolved(key);
+            if (current != null) {
+                originalOptions.put(key, current);
+            }
+        }
+        String value = desired != null ? desired : originalOptions.getOrDefault(key, shipped);
+        int result = RemixBridge.setConfigVariable(key, value);
+        if (result == 0 && desired != null) {
+            writtenOptions.add(key);
+        } else if (result == 0) {
+            // Restored: forget the cached original, so the next time the fix needs this option it reads
+            // whatever the user has set in the meantime instead of restoring a stale value over it.
+            writtenOptions.remove(key);
+            originalOptions.remove(key);
+        }
+        return result;
+    }
+
     private static boolean writeOptions() {
         try {
             boolean on = fixEnabled;
+            // The switch channel itself: always written, off is the shipped 20 the patched shaders read as off.
             int a = RemixBridge.setConfigVariable(NOISE_SCALE, desiredNoise());
-            // the shipped value in both states: with it False the bounce-ray resolve applies no glass colour at all
-            int b = RemixBridge.setConfigVariable(TRANSMISSION_APPROX, "True");
-            if (indirectAlphaDefault == null) {
-                String current = readResolved(INDIRECT_ALPHA_SHADOWS);
-                indirectAlphaDefault = current != null ? current : "True";
-            }
-            int c = RemixBridge.setConfigVariable(INDIRECT_ALPHA_SHADOWS, on ? "True" : indirectAlphaDefault);
-            // GI Spread and reach: Remix own defaults whenever the setting or the master switch is off
+            // True while the fix is on: with it False the bounce-ray resolve applies no glass colour at all.
+            int b = writeOption(TRANSMISSION_APPROX, on ? "True" : null, "True");
+            int c = writeOption(INDIRECT_ALPHA_SHADOWS, on ? "True" : null, "True");
+            // GI Spread and reach: the user's own values whenever the setting or the master switch is off.
             int level = on ? giReach : 0;
-            int d = RemixBridge.setConfigVariable(RUSSIAN_ROULETTE, level == 0 ? "True" : "False");
-            int e = RemixBridge.setConfigVariable(INDIRECT_SPREAD, level == 3 ? "0.0" : level == 2 ? "0.025" : "0.05");
-            // 8 bounces while the fix is on (water and glass refraction chains), the Remix default of 4 when off
-            int f = RemixBridge.setConfigVariable(PATH_MAX_BOUNCES, on ? "8" : "4");
-            // SHaRC history: 10 frames while the fix and Fast light fade are on, the NVIDIA 1000 otherwise
-            int g = RemixBridge.setConfigVariable(SHARC_FRAMES, on && fastLightFade ? "10" : "1000");
-            // Better translucent scatter: Y 65533 = on, anything else = off
-            int h = RemixBridge.setConfigVariable(SSS_DEBUG_PIXEL, on && betterScatter ? "65535, 65533" : "65535, 65535");
+            int d = writeOption(RUSSIAN_ROULETTE, level == 0 ? null : "False", "True");
+            int e = writeOption(INDIRECT_SPREAD,
+                    level == 0 ? null : level == 3 ? "0.0" : level == 2 ? "0.025" : "0.05", "0.05");
+            // 8 bounces while the fix is on (water and glass refraction chains).
+            int f = writeOption(PATH_MAX_BOUNCES, on ? "8" : null, "4");
+            // SHaRC history: 10 frames while the fix and Fast light fade are on.
+            int g = writeOption(SHARC_FRAMES, on && fastLightFade ? "10" : null, "1000");
+            // Better translucent scatter: Y 65533 = on, anything else = off.
+            int h = writeOption(SSS_DEBUG_PIXEL, on && betterScatter ? "65535, 65533" : null, "65535, 65535");
             if (h != 0 && !scatterWarned) {
-                // not part of the result: a runtime without this option must not make every option be rewritten each tick
+                // Not part of the result: a runtime without this option must not make every option be
+                // rewritten on the retry schedule. The bridge is up here (onClientTick gates on it), so this
+                // warning is about a real rejection, not a bridge that has not started yet.
                 scatterWarned = true;
                 MinecraftRuntime.LOGGER.warn("Light fix: better translucent scatter switch not accepted by the runtime ({})", h);
             }

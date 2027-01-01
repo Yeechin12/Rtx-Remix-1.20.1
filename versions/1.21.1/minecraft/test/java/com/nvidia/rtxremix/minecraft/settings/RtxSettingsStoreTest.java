@@ -104,19 +104,19 @@ class RtxSettingsStoreTest {
     }
 
     @Test
-    void loadSkipsUnknownIdsAndOutOfRange(@TempDir Path dir) throws Exception {
+    void loadRestoresDefaultsForOutOfRangeAndMissingEntries(@TempDir Path dir) throws Exception {
         Path file = dir.resolve("rtxremix.json");
         Files.writeString(file,
                 "{\"version\":2,\"settings\":{\"i\":9999,\"ghost\":5,\"f\":2.0}}");
-        double[] f = {0}; int[] i = {7}; boolean[] b = {true};
+        double[] f = {0}; int[] i = {7}; boolean[] b = {false};
         new RtxSettingsStore(file).load(registryWith(f, i, b));
         assertEquals(2.0, f[0]);   // applied
-        assertEquals(7, i[0]);     // out of range (max 100) -> skipped, keeps live value
-        assertTrue(b[0]); // "b" absent from JSON -> unchanged
+        assertEquals(0, i[0]);     // out of range (max 100) -> restored to default
+        assertTrue(b[0]); // "b" absent from JSON -> restored to default (true)
     }
 
     @Test
-    void loadSkipsDefaultValuedEntries(@TempDir Path dir) throws Exception {
+    void loadAppliesDefaultValuedEntries(@TempDir Path dir) throws Exception {
         Path file = dir.resolve("rtxremix.json");
         Files.writeString(file,
                 "{\"version\":2,\"settings\":{\"f\":1.0,\"i\":0,\"b\":true}}");
@@ -124,9 +124,10 @@ class RtxSettingsStoreTest {
 
         new RtxSettingsStore(file).load(registryWith(f, i, b));
 
-        assertEquals(8.0, f[0]);
-        assertEquals(9, i[0]);
-        assertFalse(b[0]);
+        // Explicit defaults in the file win over differing live values.
+        assertEquals(1.0, f[0]);
+        assertEquals(0, i[0]);
+        assertTrue(b[0]);
     }
 
     @Test

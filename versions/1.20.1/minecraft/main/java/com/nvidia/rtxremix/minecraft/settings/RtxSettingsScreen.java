@@ -24,7 +24,9 @@ public final class RtxSettingsScreen extends Screen {
     private final Runnable saveSettings;
     // 1.20.1 pads the top of the contents by 30 and this page has five categories, so the header is kept short
     // and the gap between buttons small: the last button must still clear the footer in a 240 unit high window.
-    private final HeaderAndFooterLayout layout = new HeaderAndFooterLayout(this, 22, 33);
+    // Rebuilt in every init(): Screen.resize() re-runs init() on this same instance, and a layout built once
+    // would collect a second header, body and footer on each resize.
+    private HeaderAndFooterLayout layout;
 
     public RtxSettingsScreen(Screen parent, RtxSettings settings, Runnable saveSettings) {
         super(Component.translatable("rtxremix.settings.title"));
@@ -35,6 +37,7 @@ public final class RtxSettingsScreen extends Screen {
 
     @Override
     protected void init() {
+        this.layout = new HeaderAndFooterLayout(this, 22, 33);
         FlowLayout header =
                 this.layout.addToHeader(RtxLayouts.vertical(0));
         header.addChild(new StringWidget(this.title, this.font), RtxLayouts.centered(header));
@@ -93,25 +96,25 @@ public final class RtxSettingsScreen extends Screen {
 
     @Override
     protected void repositionElements() {
-        this.layout.arrangeElements();
+        if (this.layout != null) {
+            this.layout.arrangeElements();
+        }
     }
 
     /**
      * Resets every setting, then reopens this page as a new screen instance.
      *
-     * <p>A refreshed page must be a fresh screen, never {@code clearAndInit()}
-     * on this one. The {@code layout} field is built once, in its initializer,
-     * and is never cleared, so re-running {@code init()} appends a second
-     * header, body, and footer to the same layout. The same rule holds for the
-     * category and block-light pages, where the stacking is visible: their
-     * option lists draw a translucent background, so every refresh would add
-     * another dark layer over a duplicated set of widgets.
+     * <p>A refreshed page is a fresh screen rather than {@code clearAndInit()}
+     * on this one, matching the category and block-light pages, whose option
+     * lists draw a translucent background that would stack over a duplicated
+     * set of widgets if their init() re-ran on the same instance.
      */
     private void confirmReset() {
         this.minecraft.setScreen(new ConfirmScreen(confirmed -> {
             if (confirmed) {
                 boolean rebuildBlockLights =
                         settings.hasOverrides(SettingGroup.BLOCK_LIGHTS);
+                DeferredSettings.clear();
                 settings.resetAll();
                 BlockTextureManager textures = BlockTextureManager.get();
                 boolean rebuildMaterials = textures != null

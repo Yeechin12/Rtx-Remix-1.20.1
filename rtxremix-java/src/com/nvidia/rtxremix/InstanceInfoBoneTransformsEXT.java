@@ -6,6 +6,7 @@ package com.nvidia.rtxremix;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Objects;
 
 /**
  * Per-instance bone transforms extension for skinned mesh animation.
@@ -29,12 +30,29 @@ public class InstanceInfoBoneTransformsEXT {
      * direct ByteBuffer for submission to the C bridge.
      */
     public void setBoneTransforms(Transform[] transforms) {
-        count = transforms.length;
-        if (transformData == null || transformData.capacity() < count * BYTES_PER_BONE) {
-            transformData = ByteBuffer.allocateDirect(count * BYTES_PER_BONE)
+        Objects.requireNonNull(transforms, "transforms");
+        if (transforms.length == 0 || transforms.length > MAX_BONES) {
+            throw new IllegalArgumentException("Bone count must be 1.." + MAX_BONES
+                    + ", got " + transforms.length);
+        }
+        // Validate before mutating any state, so a rejected call leaves the
+        // previous transforms intact.
+        for (int i = 0; i < transforms.length; i++) {
+            if (transforms[i] == null || transforms[i].matrix == null
+                    || transforms[i].matrix.length < FLOATS_PER_BONE) {
+                throw new IllegalArgumentException("transforms[" + i
+                        + "] must hold a float[" + FLOATS_PER_BONE + "] matrix");
+            }
+        }
+        int bytes = Math.multiplyExact(transforms.length, BYTES_PER_BONE);
+        if (transformData == null || !transformData.isDirect() || transformData.isReadOnly()
+                || transformData.capacity() < bytes) {
+            transformData = ByteBuffer.allocateDirect(bytes)
                     .order(ByteOrder.LITTLE_ENDIAN);
         }
+        count = transforms.length;
         transformData.clear();
+        transformData.order(ByteOrder.LITTLE_ENDIAN);
         for (int i = 0; i < count; i++) {
             float[] m = transforms[i].matrix;
             for (int j = 0; j < FLOATS_PER_BONE; j++) {

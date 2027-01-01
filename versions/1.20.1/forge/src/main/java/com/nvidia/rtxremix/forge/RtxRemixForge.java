@@ -7,9 +7,9 @@ package com.nvidia.rtxremix.forge;
 import com.nvidia.rtxremix.minecraft.MinecraftMenus;
 import com.nvidia.rtxremix.minecraft.MinecraftPlatform;
 import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.fml.DistExecutor;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
-import net.minecraftforge.fml.loading.FMLEnvironment;
 import net.minecraftforge.network.NetworkHooks;
 
 /** Forge's loader entrypoint. Rendering behavior lives in the shared renderer. */
@@ -26,8 +26,10 @@ public final class RtxRemixForge {
                 buffer -> buffer.writeBlockPos(beacon.getBlockPos())));
         ForgeContent.register(context.getModEventBus());
         ForgeNetworking.register();
-        if (FMLEnvironment.dist == Dist.CLIENT) {
-            ForgeClientBootstrap.install(context.getModEventBus());
-        }
+        // Double lambda keeps ForgeClientBootstrap (and the client classes
+        // it touches) from being loaded on a dedicated server.
+        DistExecutor.unsafeRunWhenOn(
+                Dist.CLIENT,
+                () -> () -> ForgeClientBootstrap.install(context.getModEventBus()));
     }
 }

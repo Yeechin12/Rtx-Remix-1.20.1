@@ -364,18 +364,33 @@ public class RemixParticleRenderer {
 
     /** Releases native and CPU particle state on the render thread after the worker is joined. */
     public void cleanup() {
-        for (DynamicBucket bucket : buckets.values()) {
-            bucket.destroy();
+        RuntimeException failure = null;
+        for (DynamicBucket bucket : new ArrayList<>(buckets.values())) {
+            try {
+                bucket.destroy();
+            } catch (RuntimeException exception) {
+                failure = accumulate(failure, exception);
+            }
         }
         buckets.clear();
 
-        if (blendExt != null) {
-            blendExt.freeNative();
+        try {
+            if (blendExt != null) {
+                blendExt.freeNative();
+            }
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
             blendExt = null;
             pNext = 0;
         }
-        if (terrainBlendExt != null) {
-            terrainBlendExt.freeNative();
+        try {
+            if (terrainBlendExt != null) {
+                terrainBlendExt.freeNative();
+            }
+        } catch (RuntimeException exception) {
+            failure = accumulate(failure, exception);
+        } finally {
             terrainBlendExt = null;
             terrainPNext = 0;
         }
@@ -388,6 +403,21 @@ public class RemixParticleRenderer {
         lastCapacityGrowCount = 0;
         lastCapacityCount = 0;
         lastMeshUpdateCount = 0;
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private static RuntimeException accumulate(
+            RuntimeException failure, RuntimeException exception) {
+        if (exception == null) {
+            return failure;
+        }
+        if (failure == null) {
+            return exception;
+        }
+        failure.addSuppressed(exception);
+        return failure;
     }
 
     public int getLastParticleCount() { return lastParticleCount; }

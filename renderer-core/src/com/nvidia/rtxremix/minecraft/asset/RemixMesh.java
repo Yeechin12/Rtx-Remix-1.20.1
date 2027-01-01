@@ -28,6 +28,10 @@ public class RemixMesh extends RemixAssetBase {
     private final long estimatedNativeBytes;
 
     public RemixMesh(RemixMeshSurface[] surfaces) {
+        if (surfaces == null) throw new NullPointerException("surfaces");
+        for (RemixMeshSurface s : surfaces) {
+            if (s == null) throw new NullPointerException("surfaces element");
+        }
         this.surfaces = surfaces;
         long bytes = 0;
         for (RemixMeshSurface s : surfaces) {
@@ -72,9 +76,16 @@ public class RemixMesh extends RemixAssetBase {
      * Used for meshes that were built but never submitted (stale results).
      */
     public void disposeData() {
-        if (!dataDisposed) {
-            doDisposeData();
-            dataDisposed = true;
+        // Under the write lock so it cannot free buffers a concurrent create is
+        // handing to the native side, nor race destroy's own disposal.
+        rwLock.writeLock().lock();
+        try {
+            if (!dataDisposed) {
+                doDisposeData();
+                dataDisposed = true;
+            }
+        } finally {
+            rwLock.writeLock().unlock();
         }
     }
 
