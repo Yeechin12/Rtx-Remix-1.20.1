@@ -35,6 +35,8 @@ import java.nio.ByteBuffer;
 final class FlywheelMeshBuilder {
 
     private static final int VERTEX_STRIDE = HardcodedVertex.STRIDE;
+    private static final int FULL_ATLAS_MIN = HardcodedVertex.packHalf2x16(0f, 0f);
+    private static final int FULL_ATLAS_MAX = HardcodedVertex.packHalf2x16(1f, 1f);
 
     private FlywheelMeshBuilder() {}
 
@@ -77,10 +79,7 @@ final class FlywheelMeshBuilder {
         boolean transferred = false;
         try {
             for (int i = 0; i < written; i++) {
-                boolean bounded = writeVertex(vertices, capture, i, textures);
-                if (!bounded) {
-                    // Bounds are written as a full-atlas rect when no sprite matches.
-                }
+                writeVertex(vertices, capture, i, textures);
             }
             vertices.flip();
 
@@ -122,9 +121,9 @@ final class FlywheelMeshBuilder {
         }
     }
 
-    /** Writes one vertex into the pooled buffer; returns whether a sprite rect was found. */
-    private static boolean writeVertex(ByteBuffer out, CaptureVertexList capture, int index,
-                                       BlockTextureManager textures) {
+    /** Writes one vertex into the pooled buffer. */
+    private static void writeVertex(ByteBuffer out, CaptureVertexList capture, int index,
+                                    BlockTextureManager textures) {
         float x = capture.x[index];
         float y = capture.y[index];
         float z = capture.z[index];
@@ -146,19 +145,18 @@ final class FlywheelMeshBuilder {
         float v = capture.v[index];
         int color = packArgb(capture.r[index], capture.g[index], capture.b[index], capture.a[index]);
 
-        int boundsMin = 0;
-        int boundsMax = 0;
+        int boundsMin;
+        int boundsMax;
         BlockTextureManager.SpriteEntry sprite = textures != null ? textures.spriteAtUv(u, v) : null;
         if (sprite != null) {
             boundsMin = HardcodedVertex.packHalf2x16(sprite.u0, sprite.v0);
             boundsMax = HardcodedVertex.packHalf2x16(sprite.u1, sprite.v1);
         } else {
             // Full-atlas bounds behave like "no bounds" and keep sampling inside the texture.
-            boundsMin = HardcodedVertex.packHalf2x16(0f, 0f);
-            boundsMax = HardcodedVertex.packHalf2x16(1f, 1f);
+            boundsMin = FULL_ATLAS_MIN;
+            boundsMax = FULL_ATLAS_MAX;
         }
         RemixMeshSurface.putVertex(out, x, y, z, nx, ny, nz, u, v, color, boundsMin, boundsMax);
-        return sprite != null;
     }
 
     private static int packArgb(float r, float g, float b, float a) {

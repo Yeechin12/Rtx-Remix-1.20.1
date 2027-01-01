@@ -37,7 +37,6 @@ import org.slf4j.LoggerFactory;
 
 import java.util.IdentityHashMap;
 import java.util.Iterator;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -324,8 +323,7 @@ public final class FlywheelBridge {
             }
             slot.seenFrame = frame;
             if (!decoder.decode(instance, renderSeconds, originX, originY, originZ, out)) continue;
-            if (!slot.hasMatrix || !sameMatrix(slot.lastMatrix, out)) {
-                System.arraycopy(out, 0, slot.lastMatrix, 0, 12);
+            if (!slot.hasMatrix || !sameMatrix(slot.transform.matrix, out)) {
                 System.arraycopy(out, 0, slot.transform.matrix, 0, 12);
                 slot.hasMatrix = true;
                 slot.instance.setTransform(slot.transform);
@@ -550,13 +548,12 @@ public final class FlywheelBridge {
         RemixMesh mesh;
         boolean meshFailed;
         long seenFrame;
-        final LinkedHashMap<Object, Slot> slots = new LinkedHashMap<>();
+        final IdentityHashMap<Object, Slot> slots = new IdentityHashMap<>();
     }
 
     private static final class Slot {
         final RemixInstance instance;
         final Transform transform = new Transform();
-        final float[] lastMatrix = new float[12];
         RemixMesh mesh;
         boolean hasMatrix;
         long seenFrame;
